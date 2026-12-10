@@ -1,0 +1,8 @@
+{
+  "name": "NinjaDrive",
+  "description": "Nuvem pessoal 100% client-side, streamer de áudio e vigia de inatividade via Telegram MTProto.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="pt-BR" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NinjaDrive — Nuvem Pessoal via Telegram MTProto</title>
+    <meta
+      name="description"
+      content="Nuvem pessoal 100% client-side, streamer de áudio e vigia de inatividade via Telegram MTProto."
+    />
+    <meta property="og:title" content="NinjaDrive — Nuvem Pessoal via Telegram MTProto" />
+    <meta
+      property="og:description"
+      content="Nuvem pessoal 100% client-side, streamer de áudio e vigia de inatividade via Telegram MTProto."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0B0F17" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="NinjaDrive" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/png" href="./icone_ninja.png" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        var g = typeof globalThis !== 'undefined' ? globalThis : window;
+        g.global = g;
+        var p = g.process || {};
+        p.browser = true;
+        p.version = p.version || 'v18.0.0';
+        p.versions = p.versions || { node: '18.0.0' };
+        p.env = p.env || {};
+        if (typeof p.nextTick !== 'function') {
+          p.nextTick = function (cb) {
+            var args = Array.prototype.slice.call(arguments, 1);
+            Promise.resolve().then(function () { cb.apply(null, args); });
+          };
+        }
+        g.process = p;
+      })();
+    </script>
+  </head>
+  <body class="bg-[#0B0F17] text-[#F1F5F9] antialiased selection:bg-sky-500/30 selection:text-sky-100">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

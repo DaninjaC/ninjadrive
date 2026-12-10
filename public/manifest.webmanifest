@@ -1,0 +1,40 @@
+{
+  "id": "./",
+  "name": "NinjaDrive",
+  "short_name": "NinjaDrive",
+  "description": "Nuvem pessoal ilimitada, streamer de áudio e vigia de inatividade via Telegram MTProto.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0B0F17",
+  "background_color": "#0B0F17",
+  "lang": "pt-BR",
+  "categories": ["productivity", "utilities", "music"],
+  "icons": [
+    {
+      "src": "./icone_ninja.png",
+      "sizes": "1408x1398",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
