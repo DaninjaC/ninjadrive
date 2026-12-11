@@ -22,6 +22,7 @@ import {
   rebuildIndexFromMessages,
   restoreFile,
   restoreFolder,
+  selectNewestIndexCandidate,
   serializeCaptionMetadata,
   softDeleteFile,
   softDeleteFolder,
@@ -445,4 +446,74 @@ test('extractInitials and isDirectPeerInput validate Telegram usernames and phon
   assert.equal(isDirectPeerInput('+5511999999999'), true);
   assert.equal(isDirectPeerInput('Aline'), false);
   assert.equal(isDirectPeerInput('@ab'), false);
+});
+
+test('selectNewestIndexCandidate picks newer unpinned recent index over older pinned index and breaks ties by messageId', () => {
+  const base: DriveIndex = {
+    version: 2,
+    lastActivityAt: '2026-12-10T10:00:00.000Z',
+    folders: [],
+    files: [],
+  };
+
+  // Unpinned recent message saved after a FLOOD_WAIT on pinMessage is newer than the older pinned message
+  const selected = selectNewestIndexCandidate([
+    {
+      messageId: 100,
+      isPinned: true,
+      messageTimestampMs: Date.parse('2026-12-10T10:00:00.000Z'),
+      caption: 'NinjaDrive Index v2 • 2026-12-10T10:00:00.000Z',
+      index: {...base, lastActivityAt: '2026-12-10T10:00:00.000Z'},
+    },
+    {
+      messageId: 105,
+      isPinned: false,
+      messageTimestampMs: Date.parse('2026-12-10T10:05:00.000Z'),
+      caption: 'NinjaDrive Index v2 • 2026-12-10T10:05:00.000Z',
+      index: {...base, lastActivityAt: '2026-12-10T10:05:00.000Z'},
+    },
+  ]);
+  assert.ok(selected);
+  assert.equal(selected.messageId, 105);
+
+  // Pinned message edited in-place later wins over an older unpinned message
+  const editedPinned = selectNewestIndexCandidate([
+    {
+      messageId: 100,
+      isPinned: true,
+      messageTimestampMs: Date.parse('2026-12-10T11:00:00.000Z'),
+      caption: 'NinjaDrive Index v2 • 2026-12-10T11:00:00.000Z',
+      index: {...base, lastActivityAt: '2026-12-10T11:00:00.000Z'},
+    },
+    {
+      messageId: 105,
+      isPinned: false,
+      messageTimestampMs: Date.parse('2026-12-10T10:05:00.000Z'),
+      caption: 'NinjaDrive Index v2 • 2026-12-10T10:05:00.000Z',
+      index: {...base, lastActivityAt: '2026-12-10T10:05:00.000Z'},
+    },
+  ]);
+  assert.ok(editedPinned);
+  assert.equal(editedPinned.messageId, 100);
+
+  // Exact timestamp tie breaks by highest messageId
+  const tie = selectNewestIndexCandidate([
+    {
+      messageId: 200,
+      isPinned: true,
+      messageTimestampMs: Date.parse('2026-12-10T12:00:00.000Z'),
+      caption: 'NinjaDrive Index v2 • 2026-12-10T12:00:00.000Z',
+      index: {...base, lastActivityAt: '2026-12-10T12:00:00.000Z'},
+    },
+    {
+      messageId: 201,
+      isPinned: false,
+      messageTimestampMs: Date.parse('2026-12-10T12:00:00.000Z'),
+      caption: 'NinjaDrive Index v2 • 2026-12-10T12:00:00.000Z',
+      index: {...base, lastActivityAt: '2026-12-10T12:00:00.000Z'},
+    },
+  ]);
+  assert.ok(tie);
+  assert.equal(tie.messageId, 201);
+  assert.equal(selectNewestIndexCandidate([]), null);
 });

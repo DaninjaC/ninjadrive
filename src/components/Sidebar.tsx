@@ -2,7 +2,6 @@ import React, {useMemo, useState} from 'react';
 import {
   ChevronDown,
   ChevronRight,
-  Cloud,
   FileText,
   Folder,
   FolderOpen,
@@ -31,6 +30,7 @@ interface SidebarProps {
   userLabel: string;
   onSelectFolder: (folderId: string | null) => void;
   onSelectFilter: (filter: QuickFilter) => void;
+  onNavigateHome: () => void;
   onToggleCollapse: () => void;
   onCloseMobile: () => void;
   onOpenSettings: () => void;
@@ -47,6 +47,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   userLabel,
   onSelectFolder,
   onSelectFilter,
+  onNavigateHome,
   onToggleCollapse,
   onCloseMobile,
   onOpenSettings,
@@ -230,18 +231,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           onClick={() => {
-            onSelectFilter('all');
-            onSelectFolder(null);
+            onNavigateHome();
             onCloseMobile();
           }}
-          className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 focus-visible:outline-none"
+          aria-label="Ir para o início do NinjaDrive"
+          className="flex min-w-0 items-center gap-2.5 text-left cursor-pointer hover:opacity-85 transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 rounded-lg"
         >
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-sky-500/30 bg-sky-500/15 text-sky-400">
-            <Cloud className="h-4 w-4" aria-hidden="true" />
-          </div>
-          <span className="font-display text-base font-bold tracking-tight text-slate-100">
-            NinjaDrive
-          </span>
+          <img
+            src={`${import.meta.env.BASE_URL}icone_ninja.png`}
+            alt="NinjaDrive"
+            className="w-8 h-8 rounded-lg object-contain shrink-0"
+          />
+          <img
+            src={`${import.meta.env.BASE_URL}daninja-logo.png`}
+            alt="DANINJA"
+            className="h-7 w-auto max-w-[130px] object-contain mix-blend-lighten select-none"
+          />
         </button>
 
         <button

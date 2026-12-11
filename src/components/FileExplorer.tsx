@@ -46,9 +46,11 @@ interface FileExplorerProps {
   files: DriveFile[];
   currentFolderId: string | null;
   quickFilter: QuickFilter;
+  searchQuery: string;
   activeAudioId: string | null;
   onNavigateFolder: (folderId: string | null) => void;
   onClearFilter: () => void;
+  onSearchQueryChange: (query: string) => void;
   onCreateFolder: (name: string, parentId: string | null) => void;
   onRenameFolder: (folderId: string, newName: string) => void;
   onMoveFolder: (folderId: string, targetParentId: string | null) => void;
@@ -109,9 +111,11 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   files,
   currentFolderId,
   quickFilter,
+  searchQuery,
   activeAudioId,
   onNavigateFolder,
   onClearFilter,
+  onSearchQueryChange,
   onCreateFolder,
   onRenameFolder,
   onMoveFolder,
@@ -131,7 +135,6 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   onSendFolderToTelegram,
   onSendFileToTelegram,
 }) => {
-  const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [isDragging, setIsDragging] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -536,13 +539,13 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                   isTrashView ? 'Buscar na Lixeira...' : 'Buscar no NinjaDrive...'
                 }
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => onSearchQueryChange(e.target.value)}
                 className="w-full rounded-lg border border-[#1F2A3D] bg-[#111827] py-2 pl-9 pr-8 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none focus:ring-1 focus:ring-sky-500"
               />
               {searchQuery && (
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => onSearchQueryChange('')}
                   aria-label="Limpar busca"
                   className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-100"
                 >
@@ -704,7 +707,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
               {normalizedQuery ? (
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => onSearchQueryChange('')}
                   className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 transition-colors"
                 >
                   Limpar busca

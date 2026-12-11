@@ -11,14 +11,17 @@ import type {
 } from '../types/drive';
 import {
   CURRENT_INDEX_VERSION,
+  INDEX_CAPTION_PREFIX,
   INDEX_FILE_NAME,
   type ChannelHistoryMessage,
+  type IndexCandidate,
   batchMessageIds,
   createEmptyDriveIndex,
   extractInitials,
   mergeDriveIndices,
   pruneTombstones,
   rebuildIndexFromMessages,
+  selectNewestIndexCandidate,
 } from './driveIndex';
 import {normalizeCheckInInterval} from './activityGuard';
 import {resolveChunkByteRanges} from './chunkTransfer';
@@ -28,7 +31,11 @@ import {
   savePersistentSession,
   saveStorageChannelRef,
 } from './sessionStorage';
-import {createSerializedTaskQueue, runWithRetry} from './saveQueue';
+import {
+  createSerializedTaskQueue,
+  isTelegramFloodWaitError,
+  runWithRetry,
+} from './saveQueue';
 
 export const STORAGE_CHANNEL_TITLE = 'TeleDrive_Storage';
 const INDEX_BACKUP_RETENTION_COUNT = 5;
@@ -58,13 +65,13 @@ const indexSaveQueue = createSerializedTaskQueue();
 export interface StoredTelegramState {
   client: TelegramClient | null;
   channelEntity: Api.Channel | null;
-  lastPinnedMessageId: number | null;
+  pinnedIndexMsgId: number | null;
 }
 
 const runtime: StoredTelegramState = {
   client: null,
   channelEntity: null,
-  lastPinnedMessageId: null,
+  pinnedIndexMsgId: null,
 };
 
 export async function disconnectTelegramClient(): Promise<void> {
@@ -77,7 +84,7 @@ export async function disconnectTelegramClient(): Promise<void> {
   }
   runtime.client = null;
   runtime.channelEntity = null;
-  runtime.lastPinnedMessageId = null;
+  runtime.pinnedIndexMsgId = null;
 }
 
 export function getActiveTelegramClient(): TelegramClient | null {
@@ -317,26 +324,20 @@ function getMessageFileName(msg: Api.Message): string | undefined {
   return fileNameAttr?.fileName;
 }
 
-async function fetchPinnedIndexMessage(channel: Api.Channel): Promise<{
-  foundPinnedMessage: boolean;
-  messageId: number | null;
-  index: DriveIndex | null;
-}> {
+function isIndexCandidateMessage(msg: Api.Message): boolean {
+  const fileName = getMessageFileName(msg);
+  const caption = msg.message || '';
+  if (fileName === INDEX_FILE_NAME) {
+    return true;
+  }
+  return Boolean(msg.document) && caption.startsWith(INDEX_CAPTION_PREFIX);
+}
+
+async function downloadAndParseIndexMessage(
+  indexMsg: Api.Message
+): Promise<DriveIndex> {
   if (!runtime.client) {
     throw new Error('Cliente Telegram não conectado.');
-  }
-
-  const pinnedMessages = await runtime.client.getMessages(channel, {
-    limit: 20,
-    filter: new Api.InputMessagesFilterPinned(),
-  });
-
-  const indexMsg = pinnedMessages.find(
-    (m) => getMessageFileName(m) === INDEX_FILE_NAME
-  );
-
-  if (!indexMsg) {
-    return {foundPinnedMessage: false, messageId: null, index: null};
   }
 
   let downloaded: Buffer | string | undefined;
@@ -344,7 +345,7 @@ async function fetchPinnedIndexMessage(channel: Api.Channel): Promise<{
     downloaded = await runtime.client.downloadMedia(indexMsg, {});
   } catch (err) {
     throw new IndexReadError(
-      `Falha ao baixar o index.json fixado no Telegram (${
+      `Falha ao baixar o index.json no Telegram (${
         err instanceof Error ? err.message : 'erro de rede'
       }). Nenhum dado foi alterado.`
     );
@@ -352,7 +353,7 @@ async function fetchPinnedIndexMessage(channel: Api.Channel): Promise<{
 
   if (!downloaded) {
     throw new IndexReadError(
-      'O download do index.json fixado retornou vazio. Nenhum dado foi alterado.'
+      'O download do index.json retornou vazio. Nenhum dado foi alterado.'
     );
   }
 
@@ -366,7 +367,7 @@ async function fetchPinnedIndexMessage(channel: Api.Channel): Promise<{
     parsed = JSON.parse(text) as DriveIndex;
   } catch {
     throw new IndexReadError(
-      'O arquivo index.json fixado está corrompido ou incompleto. Nenhum dado foi alterado.'
+      'O arquivo index.json está corrompido ou incompleto. Nenhum dado foi alterado.'
     );
   }
 
@@ -377,57 +378,148 @@ async function fetchPinnedIndexMessage(channel: Api.Channel): Promise<{
     !Array.isArray(parsed.files)
   ) {
     throw new IndexReadError(
-      'A estrutura do index.json fixado é inválida. Nenhum dado foi alterado.'
+      'A estrutura do index.json é inválida. Nenhum dado foi alterado.'
     );
   }
 
   const fallbackIso = new Date().toISOString();
   return {
-    foundPinnedMessage: true,
-    messageId: indexMsg.id,
-    index: {
-      version: parsed.version || CURRENT_INDEX_VERSION,
-      lastActivityAt: parsed.lastActivityAt || fallbackIso,
-      lastConfirmedAt:
-        parsed.lastConfirmedAt || parsed.lastActivityAt || fallbackIso,
-      checkInIntervalDays: normalizeCheckInInterval(parsed.checkInIntervalDays),
-      scheduledReminderMsgId:
-        typeof parsed.scheduledReminderMsgId === 'number'
-          ? parsed.scheduledReminderMsgId
-          : null,
-      folders: parsed.folders,
-      files: parsed.files,
-      deletedFileIds: pruneTombstones(parsed.deletedFileIds),
-      deletedFolderIds: pruneTombstones(parsed.deletedFolderIds),
-    },
+    version: parsed.version || CURRENT_INDEX_VERSION,
+    lastActivityAt: parsed.lastActivityAt || fallbackIso,
+    lastConfirmedAt:
+      parsed.lastConfirmedAt || parsed.lastActivityAt || fallbackIso,
+    checkInIntervalDays: normalizeCheckInInterval(parsed.checkInIntervalDays),
+    scheduledReminderMsgId:
+      typeof parsed.scheduledReminderMsgId === 'number'
+        ? parsed.scheduledReminderMsgId
+        : null,
+    folders: parsed.folders,
+    files: parsed.files,
+    deletedFileIds: pruneTombstones(parsed.deletedFileIds),
+    deletedFolderIds: pruneTombstones(parsed.deletedFolderIds),
   };
 }
 
 /**
- * Loads the pinned index.json from TeleDrive_Storage.
+ * Checks BOTH pinned messages AND the latest 10 messages in TeleDrive_Storage for
+ * `NinjaDrive Index v2` / `index.json` messages, returning whichever valid index has
+ * the newest timestamp.
+ */
+async function fetchLatestIndexMessage(channel: Api.Channel): Promise<{
+  foundIndexMessage: boolean;
+  messageId: number | null;
+  index: DriveIndex | null;
+}> {
+  if (!runtime.client) {
+    throw new Error('Cliente Telegram não conectado.');
+  }
+
+  const [pinnedMessages, recentMessages] = await Promise.all([
+    runtime.client.getMessages(channel, {
+      limit: 20,
+      filter: new Api.InputMessagesFilterPinned(),
+    }),
+    runtime.client.getMessages(channel, {
+      limit: 10,
+    }),
+  ]);
+
+  const pinnedIds = new Set(pinnedMessages.map((m) => m.id));
+  const candidateMap = new Map<number, Api.Message>();
+
+  for (const msg of pinnedMessages) {
+    if (isIndexCandidateMessage(msg)) {
+      candidateMap.set(msg.id, msg);
+    }
+  }
+  for (const msg of recentMessages) {
+    if (
+      msg.document &&
+      ((msg.message || '').startsWith(INDEX_CAPTION_PREFIX) ||
+        getMessageFileName(msg) === INDEX_FILE_NAME)
+    ) {
+      candidateMap.set(msg.id, msg);
+    }
+  }
+
+  if (candidateMap.size === 0) {
+    return {foundIndexMessage: false, messageId: null, index: null};
+  }
+
+  const parsedCandidates: IndexCandidate[] = [];
+  let lastReadError: IndexReadError | null = null;
+
+  for (const msg of candidateMap.values()) {
+    try {
+      const parsed = await downloadAndParseIndexMessage(msg);
+      const editSec =
+        typeof (msg as {editDate?: number}).editDate === 'number'
+          ? (msg as {editDate?: number}).editDate!
+          : 0;
+      const dateSec = typeof msg.date === 'number' ? msg.date : 0;
+      parsedCandidates.push({
+        messageId: msg.id,
+        isPinned: pinnedIds.has(msg.id),
+        messageTimestampMs: Math.max(editSec, dateSec) * 1000,
+        caption: msg.message || undefined,
+        index: parsed,
+      });
+    } catch (err) {
+      if (err instanceof IndexReadError) {
+        lastReadError = err;
+      } else {
+        lastReadError = new IndexReadError(
+          err instanceof Error
+            ? err.message
+            : 'Falha ao ler index.json no Telegram.'
+        );
+      }
+    }
+  }
+
+  const newest = selectNewestIndexCandidate(parsedCandidates);
+  if (!newest) {
+    throw (
+      lastReadError ??
+      new IndexReadError(
+        'Não foi possível ler nenhum index.json válido no canal. Nenhum dado foi alterado.'
+      )
+    );
+  }
+
+  return {
+    foundIndexMessage: true,
+    messageId: newest.messageId,
+    index: newest.index,
+  };
+}
+
+/**
+ * Loads the newest valid index.json from TeleDrive_Storage (checking both pinned messages
+ * and the latest 10 channel messages starting with "NinjaDrive Index v2").
  * - Throws StorageChannelNotFoundError if channel does not exist (never auto-creates).
- * - Throws IndexReadError if a pinned index.json exists but cannot be downloaded or parsed
+ * - Throws IndexReadError if index.json messages exist but none can be downloaded/parsed
  *   (NEVER falls back to creating an empty index).
- * - Only creates a fresh empty index when the channel genuinely has no pinned index.json.
+ * - Only creates a fresh empty index when the channel genuinely has no index.json yet.
  */
 export async function loadDriveIndexFromTelegram(options?: {
   forceDialogSearch?: boolean;
 }): Promise<DriveIndex> {
   const channel = await ensureStorageChannel(options);
-  const {foundPinnedMessage, messageId, index} =
-    await fetchPinnedIndexMessage(channel);
+  const {foundIndexMessage, messageId, index} =
+    await fetchLatestIndexMessage(channel);
 
-  if (foundPinnedMessage && index) {
-    runtime.lastPinnedMessageId = messageId;
+  if (foundIndexMessage && index) {
+    runtime.pinnedIndexMsgId = messageId;
     return index;
   }
 
-  if (foundPinnedMessage && !index) {
+  if (foundIndexMessage && !index) {
     throw new IndexReadError();
   }
 
   const fresh = createEmptyDriveIndex(new Date().toISOString());
-  runtime.lastPinnedMessageId = null;
+  runtime.pinnedIndexMsgId = null;
   return saveDriveIndexToTelegram(fresh);
 }
 
@@ -473,8 +565,12 @@ async function pruneOldIndexBackups(
 }
 
 /**
- * Serialized, concurrency-protected save of index.json with 2 automatic retries (2s backoff)
- * and 5-version rolling backup retention in TeleDrive_Storage.
+ * Serialized, concurrency-protected save of index.json with 2 automatic retries (2s backoff).
+ * - Prefers in-place `client.editMessage` on `pinnedIndexMsgId` so `messages.UpdatePinnedMessage`
+ *   is NOT called repeatedly (avoiding Telegram FLOOD_WAIT).
+ * - Only sends a new message + `pinMessage` if no index message exists yet or `editMessage` fails.
+ * - If `pinMessage` throws FLOOD_WAIT after `sendFile` succeeded, logs a warning and keeps
+ *   the newly sent message as the active index without failing or reverting.
  */
 export async function saveDriveIndexToTelegram(
   indexToSave: DriveIndex
@@ -492,33 +588,63 @@ export async function saveDriveIndexToTelegram(
         let finalIndex: DriveIndex = {
           ...indexToSave,
           version: Math.max(indexToSave.version || 1, CURRENT_INDEX_VERSION),
-          lastActivityAt: indexToSave.lastActivityAt || nowIso,
+          lastActivityAt: nowIso,
           deletedFileIds: pruneTombstones(indexToSave.deletedFileIds, now),
           deletedFolderIds: pruneTombstones(indexToSave.deletedFolderIds, now),
         };
 
-        // Concurrency check against latest remote pinned message (respecting tombstones)
-        const remoteSnapshot = await fetchPinnedIndexMessage(channel);
-        const previousPinnedId = remoteSnapshot.messageId;
+        // Concurrency check against latest remote index message (pinned or latest 10)
+        const remoteSnapshot = await fetchLatestIndexMessage(channel);
+        const remoteMessageId = remoteSnapshot.messageId;
 
         if (
-          previousPinnedId !== null &&
-          runtime.lastPinnedMessageId !== null &&
-          previousPinnedId !== runtime.lastPinnedMessageId &&
+          remoteMessageId !== null &&
+          runtime.pinnedIndexMsgId !== null &&
+          remoteMessageId !== runtime.pinnedIndexMsgId &&
           remoteSnapshot.index
         ) {
           finalIndex = mergeDriveIndices(finalIndex, remoteSnapshot.index, now);
         }
 
+        const caption = `NinjaDrive Index v${finalIndex.version} • ${nowIso}`;
         const buf = Buffer.from(
           JSON.stringify(finalIndex, null, 2),
           'utf-8'
         ) as Buffer & {name?: string};
         buf.name = INDEX_FILE_NAME;
 
+        const targetMsgId = remoteMessageId ?? runtime.pinnedIndexMsgId;
+
+        // 1. Primary path: edit existing pinned/active index message in-place (zero UpdatePinnedMessage calls)
+        if (targetMsgId !== null) {
+          try {
+            await runtime.client.editMessage(channel, {
+              message: targetMsgId,
+              text: caption,
+              file: buf,
+              // GramJS messages.d.ts erroneously types forceDocument as `false` instead of `boolean`
+              forceDocument: true as unknown as false,
+            });
+            runtime.pinnedIndexMsgId = targetMsgId;
+            return finalIndex;
+          } catch (editErr) {
+            const editMsg =
+              editErr instanceof Error ? editErr.message : String(editErr);
+            if (/MESSAGE_NOT_MODIFIED/i.test(editMsg)) {
+              runtime.pinnedIndexMsgId = targetMsgId;
+              return finalIndex;
+            }
+            console.warn(
+              '[NinjaDrive] Falha ao atualizar index.json via editMessage; enviando nova mensagem:',
+              editErr
+            );
+          }
+        }
+
+        // 2. Fallback path: send new index.json message and attempt pinMessage
         const sentMsg = await runtime.client.sendFile(channel, {
           file: buf,
-          caption: `NinjaDrive Index v${finalIndex.version} • ${nowIso}`,
+          caption,
           forceDocument: true,
           silent: true,
         });
@@ -529,10 +655,26 @@ export async function saveDriveIndexToTelegram(
           );
         }
 
-        await runtime.client.pinMessage(channel, sentMsg.id, {notify: false});
-        runtime.lastPinnedMessageId = sentMsg.id;
+        // Keep the newly sent message as active index immediately after sendFile succeeds
+        runtime.pinnedIndexMsgId = sentMsg.id;
 
-        // Keep last 5 index.json versions; prune only older ones AFTER upload & pin succeed
+        try {
+          await runtime.client.pinMessage(channel, sentMsg.id, {notify: false});
+        } catch (pinErr) {
+          if (isTelegramFloodWaitError(pinErr)) {
+            console.warn(
+              '[NinjaDrive] FLOOD_WAIT em UpdatePinnedMessage ignorado; nova mensagem de index.json mantida como índice ativo:',
+              pinErr
+            );
+          } else {
+            console.warn(
+              '[NinjaDrive] Não foi possível fixar nova mensagem de index.json (índice já foi salvo no canal):',
+              pinErr
+            );
+          }
+        }
+
+        // Keep last 5 index.json versions; prune only older ones AFTER upload succeeds
         await pruneOldIndexBackups(channel, sentMsg.id);
 
         return finalIndex;

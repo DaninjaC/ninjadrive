@@ -8,10 +8,66 @@ import type {
 import {MAX_CHUNK_SIZE, guessMimeType} from './chunkTransfer';
 
 export const INDEX_FILE_NAME = 'index.json';
+export const INDEX_CAPTION_PREFIX = 'NinjaDrive Index v2';
 export const CURRENT_INDEX_VERSION = 2;
 export const TOMBSTONE_RETENTION_DAYS = 90;
 export const TRASH_RETENTION_DAYS = 30;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+export interface IndexCandidate {
+  messageId: number;
+  isPinned: boolean;
+  messageTimestampMs: number;
+  caption?: string;
+  index: DriveIndex;
+}
+
+function extractCaptionTimestampMs(caption?: string): number {
+  if (!caption) return 0;
+  const match = caption.match(
+    /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/
+  );
+  if (!match) return 0;
+  const parsed = Date.parse(match[0]);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function getIndexCandidateTimestampMs(candidate: IndexCandidate): number {
+  const captionMs = extractCaptionTimestampMs(candidate.caption);
+  const lastActivityMs = Date.parse(candidate.index.lastActivityAt || '');
+  const activityMs = Number.isNaN(lastActivityMs) ? 0 : lastActivityMs;
+  const messageMs = Number.isFinite(candidate.messageTimestampMs)
+    ? candidate.messageTimestampMs
+    : 0;
+  return Math.max(captionMs, activityMs, messageMs);
+}
+
+/**
+ * Selects the newest valid DriveIndex among pinned and recent channel messages.
+ * Compares the freshest known timestamp (caption ISO, index.lastActivityAt, message date/editDate)
+ * and breaks ties by highest Telegram messageId.
+ */
+export function selectNewestIndexCandidate(
+  candidates: IndexCandidate[]
+): IndexCandidate | null {
+  if (candidates.length === 0) return null;
+  let best = candidates[0];
+  let bestTs = getIndexCandidateTimestampMs(best);
+
+  for (let i = 1; i < candidates.length; i++) {
+    const current = candidates[i];
+    const currentTs = getIndexCandidateTimestampMs(current);
+    if (
+      currentTs > bestTs ||
+      (currentTs === bestTs && current.messageId > best.messageId)
+    ) {
+      best = current;
+      bestTs = currentTs;
+    }
+  }
+
+  return best;
+}
 
 export function createEmptyDriveIndex(
   nowIso: string = new Date().toISOString()

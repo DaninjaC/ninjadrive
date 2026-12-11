@@ -57,6 +57,7 @@ import {
   isAudioFile,
   isDescendantFolder,
   isTrashedItem,
+  mergeDriveIndices,
   permanentlyDeleteFile,
   permanentlyDeleteFolder,
   restoreFile,
@@ -81,7 +82,11 @@ import {
   scheduleCapacitorInactivityNotification,
   scheduleCapacitorTestNotification,
 } from './services/activityGuard';
-import {createSerializedTaskQueue} from './services/saveQueue';
+import {
+  INDEX_SAVE_DEBOUNCE_MS,
+  createDebouncedCoalescer,
+  createSerializedTaskQueue,
+} from './services/saveQueue';
 
 type BootIssue =
   | {type: 'channel-missing'}
@@ -103,6 +108,7 @@ export default function App() {
 
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -121,8 +127,18 @@ export default function App() {
   // Refs synced immediately so queued index commits & long uploads never read stale closures
   const sessionRef = useRef<AuthSession | null>(null);
   const driveIndexRef = useRef<DriveIndex | null>(null);
+  const lastCommittedIndexRef = useRef<DriveIndex | null>(null);
+  const batchHasUnrevertableRef = useRef(false);
   const saveQueueRef = useRef(createSerializedTaskQueue());
   const pendingSyncCountRef = useRef(0);
+  const flushPendingIndexSaveRef = useRef<() => Promise<boolean>>(
+    async () => false
+  );
+  const indexSaveDebouncerRef = useRef(
+    createDebouncedCoalescer<boolean>(INDEX_SAVE_DEBOUNCE_MS, () =>
+      flushPendingIndexSaveRef.current()
+    )
+  );
 
   const setSessionSynced = useCallback((next: AuthSession | null) => {
     sessionRef.current = next;
@@ -163,13 +179,14 @@ export default function App() {
     [transfers]
   );
 
-  // Prevent accidental F5 reload or tab close while uploads, downloads, or index.json saves are in flight
+  // Prevent accidental F5 reload or tab close while uploads, downloads, or debounced/in-flight index.json saves are pending
   useEffect(() => {
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       const hasPendingSave =
         syncing ||
         pendingSyncCountRef.current > 0 ||
-        saveQueueRef.current.getPendingCount() > 0;
+        saveQueueRef.current.getPendingCount() > 0 ||
+        indexSaveDebouncerRef.current.hasPending();
 
       if (hasActiveTransfers || hasPendingSave) {
         event.preventDefault();
@@ -182,6 +199,13 @@ export default function App() {
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
   }, [hasActiveTransfers, syncing]);
+
+  useEffect(() => {
+    const debouncer = indexSaveDebouncerRef.current;
+    return () => {
+      debouncer.cancel();
+    };
+  }, []);
 
   const hydrateIndexWithGuard = useCallback((loaded: DriveIndex): DriveIndex => {
     const resolved = resolveGuardConfig(loaded, loadLocalGuardConfig());
@@ -212,6 +236,7 @@ export default function App() {
           await loadDriveIndexFromTelegram(options)
         );
         setSessionSynced(activeSession);
+        lastCommittedIndexRef.current = remoteIndex;
         setDriveIndexSynced(remoteIndex);
         setBootIssue(null);
         setSaveError(null);
@@ -282,6 +307,9 @@ export default function App() {
   ]);
 
   const retryPersistCurrentIndex = useCallback(async (): Promise<boolean> => {
+    indexSaveDebouncerRef.current.cancel();
+    batchHasUnrevertableRef.current = false;
+
     return saveQueueRef.current.enqueue(async () => {
       if (!sessionRef.current || !driveIndexRef.current) return false;
       pendingSyncCountRef.current += 1;
@@ -289,7 +317,18 @@ export default function App() {
       try {
         const latestSnapshot = driveIndexRef.current;
         const mergedRemote = await saveDriveIndexToTelegram(latestSnapshot);
-        setDriveIndexSynced(mergedRemote);
+        lastCommittedIndexRef.current = mergedRemote;
+        if (
+          indexSaveDebouncerRef.current.hasScheduledTimer() &&
+          driveIndexRef.current &&
+          driveIndexRef.current !== latestSnapshot
+        ) {
+          setDriveIndexSynced(
+            mergeDriveIndices(driveIndexRef.current, mergedRemote)
+          );
+        } else {
+          setDriveIndexSynced(mergedRemote);
+        }
         setSaveError(null);
         showToast('Índice salvo no Telegram com sucesso.');
         return true;
@@ -310,17 +349,90 @@ export default function App() {
           0,
           pendingSyncCountRef.current - 1
         );
-        if (pendingSyncCountRef.current === 0) {
+        if (
+          pendingSyncCountRef.current === 0 &&
+          !indexSaveDebouncerRef.current.hasScheduledTimer()
+        ) {
           setSyncing(false);
         }
       }
     });
   }, [setDriveIndexSynced, showToast]);
 
+  flushPendingIndexSaveRef.current = async (): Promise<boolean> => {
+    const batchUnrevertable = batchHasUnrevertableRef.current;
+    batchHasUnrevertableRef.current = false;
+
+    return saveQueueRef.current.enqueue(async () => {
+      const activeSession = sessionRef.current;
+      const snapshotToSave = driveIndexRef.current;
+      const fallbackIndex = lastCommittedIndexRef.current;
+      if (!activeSession || !snapshotToSave) return false;
+
+      pendingSyncCountRef.current += 1;
+      setSyncing(true);
+      try {
+        const mergedRemote = await saveDriveIndexToTelegram(snapshotToSave);
+        lastCommittedIndexRef.current = mergedRemote;
+        if (
+          indexSaveDebouncerRef.current.hasScheduledTimer() &&
+          driveIndexRef.current &&
+          driveIndexRef.current !== snapshotToSave
+        ) {
+          setDriveIndexSynced(
+            mergeDriveIndices(driveIndexRef.current, mergedRemote)
+          );
+        } else {
+          setDriveIndexSynced(mergedRemote);
+        }
+        setSaveError(null);
+        return true;
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? `Falha ao salvar index.json no Telegram: ${err.message}`
+            : 'Falha ao salvar alterações no Telegram.';
+        const hasNewerQueuedEdits =
+          indexSaveDebouncerRef.current.hasScheduledTimer();
+
+        if (!batchUnrevertable && !hasNewerQueuedEdits && fallbackIndex) {
+          setDriveIndexSynced(fallbackIndex);
+          setSaveError({
+            message: `${message} A alteração local foi revertida para proteger seu índice.`,
+            retry: () => {
+              setDriveIndexSynced(snapshotToSave);
+              void retryPersistCurrentIndex();
+            },
+          });
+        } else {
+          setSaveError({
+            message: `${message} Os arquivos enviados continuam no canal — salve o índice novamente para registrá-los.`,
+            retry: () => {
+              void retryPersistCurrentIndex();
+            },
+          });
+        }
+        return false;
+      } finally {
+        pendingSyncCountRef.current = Math.max(
+          0,
+          pendingSyncCountRef.current - 1
+        );
+        if (
+          pendingSyncCountRef.current === 0 &&
+          !indexSaveDebouncerRef.current.hasScheduledTimer()
+        ) {
+          setSyncing(false);
+        }
+      }
+    });
+  };
+
   /**
-   * Serialized index commit queue:
-   * - Always reads the latest driveIndex from driveIndexRef.current inside the queue (no stale closures).
-   * - Retries 2x with 2s backoff via saveDriveIndexToTelegram.
+   * Debounced & serialized index commit pipeline:
+   * - Applies optimistic state immediately to driveIndexRef.current & React UI.
+   * - Coalesces rapid mutations within 2.5 seconds into a single Telegram index save
+   *   (using editMessage in-place) to avoid FLOOD_WAIT rate limits.
    * - On failure: shows a persistent top error banner with retry action and reverts optimistic state
    *   for non-upload mutations (uploads keep entries in memory so retry saves them safely).
    */
@@ -329,58 +441,22 @@ export default function App() {
       updater: (prev: DriveIndex) => DriveIndex,
       options?: {revertOnFailure?: boolean}
     ): Promise<boolean> => {
+      const activeSession = sessionRef.current;
+      const baseIndex = driveIndexRef.current;
+      if (!activeSession || !baseIndex) return false;
+
       const revertOnFailure = options?.revertOnFailure ?? true;
+      if (!revertOnFailure) {
+        batchHasUnrevertableRef.current = true;
+      }
 
-      return saveQueueRef.current.enqueue(async () => {
-        const activeSession = sessionRef.current;
-        const baseIndex = driveIndexRef.current;
-        if (!activeSession || !baseIndex) return false;
+      const optimistic = updater(baseIndex);
+      setDriveIndexSynced(optimistic);
+      setSyncing(true);
 
-        const optimistic = updater(baseIndex);
-        setDriveIndexSynced(optimistic);
-
-        pendingSyncCountRef.current += 1;
-        setSyncing(true);
-        try {
-          const mergedRemote = await saveDriveIndexToTelegram(optimistic);
-          setDriveIndexSynced(mergedRemote);
-          setSaveError(null);
-          return true;
-        } catch (err) {
-          const message =
-            err instanceof Error
-              ? `Falha ao salvar index.json no Telegram: ${err.message}`
-              : 'Falha ao salvar alterações no Telegram.';
-
-          if (revertOnFailure) {
-            setDriveIndexSynced(baseIndex);
-            setSaveError({
-              message: `${message} A alteração local foi revertida para proteger seu índice.`,
-              retry: () => {
-                void commitIndexChange(updater, options);
-              },
-            });
-          } else {
-            setSaveError({
-              message: `${message} Os arquivos enviados continuam no canal — salve o índice novamente para registrá-los.`,
-              retry: () => {
-                void retryPersistCurrentIndex();
-              },
-            });
-          }
-          return false;
-        } finally {
-          pendingSyncCountRef.current = Math.max(
-            0,
-            pendingSyncCountRef.current - 1
-          );
-          if (pendingSyncCountRef.current === 0) {
-            setSyncing(false);
-          }
-        }
-      });
+      return indexSaveDebouncerRef.current.schedule();
     },
-    [retryPersistCurrentIndex, setDriveIndexSynced]
+    [setDriveIndexSynced]
   );
 
   const upsertTransfer = useCallback((task: TransferTask) => {
@@ -485,6 +561,10 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    indexSaveDebouncerRef.current.cancel();
+    batchHasUnrevertableRef.current = false;
+    lastCommittedIndexRef.current = null;
+    setSyncing(false);
     await disconnectTelegramClient();
     await clearPersistentSessionOnly();
     setSessionSynced(null);
@@ -500,8 +580,15 @@ export default function App() {
     setInactivityReminderWarning(null);
     setCurrentFolderId(null);
     setQuickFilter('all');
+    setSearchQuery('');
     showToast('Sessão encerrada. Suas chaves API foram mantidas para reconexão.');
   };
+
+  const handleNavigateHome = useCallback(() => {
+    setCurrentFolderId(null);
+    setQuickFilter('all');
+    setSearchQuery('');
+  }, []);
 
   const handleCreateFolder = (name: string, parentId: string | null) => {
     const nowIso = new Date().toISOString();
@@ -752,8 +839,8 @@ export default function App() {
     }));
     setTransfers((prev) => [...queuedTasks, ...prev]);
 
-    let committedCount = 0;
-    let lastCommittedName = '';
+    const uploadedNames: string[] = [];
+    let lastSavePromise: Promise<boolean> | null = null;
 
     for (const {file, taskId} of queuedItems) {
       let uploaded: DriveFile;
@@ -790,8 +877,10 @@ export default function App() {
         )
       );
 
-      // Commit THIS individual file to driveIndex & index.json immediately (never wait for full batch)
-      const saved = await commitIndexChange(
+      // Register THIS individual file in driveIndex immediately and schedule a debounced Telegram save
+      // (rapid multi-file batches coalesce into a single editMessage; slow uploads save 2.5s after each file)
+      uploadedNames.push(uploaded.name);
+      lastSavePromise = commitIndexChange(
         (prev) => {
           if (prev.files.some((f) => f.id === uploaded.id)) {
             return prev;
@@ -813,19 +902,17 @@ export default function App() {
         },
         {revertOnFailure: false}
       );
-
-      if (saved) {
-        committedCount += 1;
-        lastCommittedName = uploaded.name;
-      }
     }
 
-    if (committedCount > 0) {
-      showToast(
-        committedCount === 1
-          ? `"${lastCommittedName}" enviado sem compressão.`
-          : `${committedCount} arquivos enviados sem compressão.`
-      );
+    if (lastSavePromise) {
+      const saved = await lastSavePromise;
+      if (saved && uploadedNames.length > 0) {
+        showToast(
+          uploadedNames.length === 1
+            ? `"${uploadedNames[0]}" enviado sem compressão.`
+            : `${uploadedNames.length} arquivos enviados sem compressão.`
+        );
+      }
     }
   };
 
@@ -847,6 +934,8 @@ export default function App() {
   };
 
   const handleRebuildIndex = async () => {
+    indexSaveDebouncerRef.current.cancel();
+    batchHasUnrevertableRef.current = false;
     await saveQueueRef.current.enqueue(async () => {
       const current = driveIndexRef.current;
       if (!sessionRef.current || !current) return;
@@ -856,10 +945,12 @@ export default function App() {
         checkInIntervalDays: guard.checkInIntervalDays,
         scheduledReminderMsgId: guard.scheduledReminderMsgId,
       });
+      lastCommittedIndexRef.current = rebuilt;
       setDriveIndexSynced(rebuilt);
       setSaveError(null);
       setCurrentFolderId(null);
       setQuickFilter('all');
+      setSearchQuery('');
     });
   };
 
@@ -1249,6 +1340,7 @@ export default function App() {
           userLabel={session.userLabel}
           onSelectFolder={setCurrentFolderId}
           onSelectFilter={setQuickFilter}
+          onNavigateHome={handleNavigateHome}
           onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
           onCloseMobile={() => setMobileSidebarOpen(false)}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -1256,8 +1348,8 @@ export default function App() {
         />
 
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Top Workspace Header — Single-row mobile & desktop with centered DANINJA logo */}
-          <header className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-b border-[#1F2A3D] bg-[#0B0F17] px-3 py-2.5 sm:px-6 sm:py-3">
+          {/* Top Workspace Header — Clean title on left and Inactivity status pill on right */}
+          <header className="flex items-center justify-between gap-2 border-b border-[#1F2A3D] bg-[#0B0F17] px-3 py-2.5 sm:px-6 sm:py-3">
             {/* Left: Menu + Compact NinjaDrive Title */}
             <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 justify-start">
               <button
@@ -1295,17 +1387,8 @@ export default function App() {
               )}
             </div>
 
-            {/* Center: Attached DANINJA Logo */}
-            <div className="flex items-center justify-center px-1">
-              <img
-                src="./daninja-logo.png"
-                alt="DANINJA"
-                className="h-6 sm:h-7 w-auto object-contain mix-blend-lighten select-none"
-              />
-            </div>
-
             {/* Right: Compact Clickable Inactivity Status Pill */}
-            <div className="flex items-center justify-end min-w-0">
+            <div className="flex items-center justify-end min-w-0 shrink-0">
               <InactivityBadge
                 status={inactivityStatus}
                 onClick={() => setInactivityModalOpen(true)}
@@ -1347,9 +1430,11 @@ export default function App() {
             files={driveIndex.files}
             currentFolderId={currentFolderId}
             quickFilter={quickFilter}
+            searchQuery={searchQuery}
             activeAudioId={currentTrack?.id || null}
             onNavigateFolder={setCurrentFolderId}
             onClearFilter={() => setQuickFilter('all')}
+            onSearchQueryChange={setSearchQuery}
             onCreateFolder={handleCreateFolder}
             onRenameFolder={handleRenameFolder}
             onMoveFolder={handleMoveFolder}
