@@ -1,7 +1,8 @@
+import {Buffer} from 'buffer';
 import {Api, TelegramClient} from 'telegram';
-import {CustomFile} from 'telegram/client/uploads';
 import {StringSession} from 'telegram/sessions';
 import bigInt from 'big-integer';
+import {sendCustomFileToPeer} from './telegramUpload';
 import type {
   AuthSession,
   DriveFile,
@@ -512,17 +513,11 @@ export async function saveDriveIndexToTelegram(
         const jsonBytes = new TextEncoder().encode(
           JSON.stringify(finalIndex, null, 2)
         );
-        const customFile = new CustomFile(
-          INDEX_FILE_NAME,
-          jsonBytes.byteLength,
-          '',
-          Buffer.from(jsonBytes)
-        );
 
-        const sentMsg = await runtime.client.sendFile(channel, {
-          file: customFile,
+        const sentMsg = await sendCustomFileToPeer(runtime.client, channel, {
+          fileName: INDEX_FILE_NAME,
+          data: jsonBytes,
           caption: `NinjaDrive Index v${finalIndex.version} • ${nowIso}`,
-          forceDocument: true,
           silent: true,
         });
 
@@ -552,20 +547,13 @@ export async function uploadChunkBlobToTelegram(opts: {
     throw new Error('Cliente Telegram não conectado.');
   }
   const channel = await ensureStorageChannel();
-  const arrayBuffer = await opts.blob.arrayBuffer();
-  const customFile = new CustomFile(
-    opts.fileName,
-    arrayBuffer.byteLength,
-    '',
-    Buffer.from(arrayBuffer)
-  );
 
-  const sentMsg = await runtime.client.sendFile(channel, {
-    file: customFile,
+  const sentMsg = await sendCustomFileToPeer(runtime.client, channel, {
+    fileName: opts.fileName,
+    data: opts.blob,
     caption: opts.caption,
-    forceDocument: true,
     silent: true,
-    progressCallback: (progress: number) => {
+    onProgress: (progress: number) => {
       opts.onProgress(progress);
     },
   });

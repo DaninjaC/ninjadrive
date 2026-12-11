@@ -65,6 +65,7 @@ export default defineConfig(() => {
         'path-browserify',
         'os-browserify',
         'telegram',
+        'telegram/client/uploads',
       ],
       esbuildOptions: {
         define: {
