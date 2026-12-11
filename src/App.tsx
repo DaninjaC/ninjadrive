@@ -26,6 +26,7 @@ import {TransferDrawer} from './components/TransferDrawer';
 import {AudioPlayer} from './components/AudioPlayer';
 import {SettingsModal} from './components/SettingsModal';
 import {SendToTelegramModal} from './components/SendToTelegramModal';
+import {ImageLightboxModal} from './components/ImageLightboxModal';
 import {OfflineBanner} from './components/PWAInstallButton';
 import ninjaIcon from './assets/images/icone_ninja.png';
 import {
@@ -113,6 +114,7 @@ export default function App() {
   const [transfers, setTransfers] = useState<TransferTask[]>([]);
   const [currentTrack, setCurrentTrack] = useState<DriveFile | null>(null);
   const [playbackQueue, setPlaybackQueue] = useState<DriveFile[] | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<DriveFile | null>(null);
   const [sendTarget, setSendTarget] = useState<SendTelegramTarget | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -491,6 +493,7 @@ export default function App() {
     setSaveError(null);
     setCurrentTrack(null);
     setPlaybackQueue(null);
+    setLightboxImage(null);
     setTransfers([]);
     setSettingsOpen(false);
     setInactivityModalOpen(false);
@@ -1355,6 +1358,7 @@ export default function App() {
             onPermanentDeleteFolder={handlePermanentDeleteFolder}
             onUploadFiles={(list) => void handleUploadFiles(list)}
             onPlayAudio={handlePlayAudio}
+            onPreviewImage={(file) => setLightboxImage(file)}
             onDownloadFile={(file) => void handleDownloadFile(file)}
             onRenameFile={handleRenameFile}
             onMoveFile={handleMoveFile}
@@ -1446,6 +1450,13 @@ export default function App() {
         onSent={(recipientName) => {
           showToast(`Enviado no Telegram para ${recipientName}!`);
         }}
+      />
+
+      {/* Full-Resolution Uncompressed Image Lightbox Modal */}
+      <ImageLightboxModal
+        file={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+        onDownloadFile={(file) => void handleDownloadFile(file)}
       />
 
       {/* Toast Feedback */}

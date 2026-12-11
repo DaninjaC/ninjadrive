@@ -57,6 +57,7 @@ interface FileExplorerProps {
   onPermanentDeleteFolder: (folderId: string) => void;
   onUploadFiles: (fileList: FileList | File[]) => void;
   onPlayAudio: (file: DriveFile, queue?: DriveFile[]) => void;
+  onPreviewImage: (file: DriveFile) => void;
   onDownloadFile: (file: DriveFile) => void;
   onRenameFile: (fileId: string, newName: string) => void;
   onMoveFile: (fileId: string, targetFolderId: string | null) => void;
@@ -119,6 +120,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   onPermanentDeleteFolder,
   onUploadFiles,
   onPlayAudio,
+  onPreviewImage,
   onDownloadFile,
   onRenameFile,
   onMoveFile,
@@ -336,6 +338,8 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     if (isTrashView) return;
     if (isAudioFile(file)) {
       onPlayAudio(file, currentFolderAudioFiles);
+    } else if (isImageFile(file)) {
+      onPreviewImage(file);
     } else {
       setModal({type: 'preview', file});
     }
@@ -966,8 +970,9 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                     const isPlayingThis = activeAudioId === file.id;
                     const menuKey = `file:${file.id}`;
                     const menuOpen = openMenuId === menuKey;
+                    const thumbSrc = file.thumbnail || file.previewUrl;
                     const showPhotoThumb =
-                      image && file.previewUrl && !brokenImages.has(file.id);
+                      Boolean(thumbSrc) && !brokenImages.has(file.id);
                     const expired =
                       isTrashView && isExpiredInTrash(file.trashedAt);
 
@@ -992,21 +997,24 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                               ? `Arquivo na lixeira ${file.name}`
                               : audio
                                 ? `Tocar áudio ${file.name}`
-                                : `Abrir arquivo ${file.name}`
+                                : image
+                                  ? `Visualizar imagem ${file.name}`
+                                  : `Abrir arquivo ${file.name}`
                           }
                           className="relative aspect-4/3 w-full overflow-hidden rounded-t-[11px] bg-[#0B0F17] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sky-400 disabled:cursor-default"
                         >
                           {showPhotoThumb ? (
                             <img
-                              src={file.previewUrl}
+                              src={thumbSrc}
                               alt={file.name}
-                              referrerPolicy="no-referrer"
+                              loading="lazy"
+                              decoding="async"
                               onError={() =>
                                 setBrokenImages((prev) =>
                                   new Set(prev).add(file.id)
                                 )
                               }
-                              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                              className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
                             />
                           ) : audio ? (
                             <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-gradient-to-br from-[#0F172A] via-[#111827] to-[#0B1220] p-4">
@@ -1425,6 +1433,9 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                   const audio = isAudioFile(file);
                   const expired =
                     isTrashView && isExpiredInTrash(file.trashedAt);
+                  const thumbSrc = file.thumbnail || file.previewUrl;
+                  const showListThumb =
+                    Boolean(thumbSrc) && !brokenImages.has(file.id);
                   return (
                     <tr
                       key={file.id}
@@ -1434,7 +1445,16 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                         <div className="flex flex-wrap items-center gap-2">
                           {isTrashView ? (
                             <span className="flex items-center gap-2.5 font-medium text-slate-100">
-                              {renderFileIcon(file, 'h-4 w-4 shrink-0')}
+                              {showListThumb ? (
+                                <img
+                                  src={thumbSrc}
+                                  alt={file.name}
+                                  loading="lazy"
+                                  className="h-7 w-7 shrink-0 rounded object-cover border border-[#1F2A3D]"
+                                />
+                              ) : (
+                                renderFileIcon(file, 'h-4 w-4 shrink-0')
+                              )}
                               <span className="truncate max-w-[220px] sm:max-w-md">
                                 {file.name}
                               </span>
@@ -1445,7 +1465,16 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                               onClick={() => handleOpenFile(file)}
                               className="flex items-center gap-2.5 text-left font-medium text-slate-100 hover:text-sky-300"
                             >
-                              {renderFileIcon(file, 'h-4 w-4 shrink-0')}
+                              {showListThumb ? (
+                                <img
+                                  src={thumbSrc}
+                                  alt={file.name}
+                                  loading="lazy"
+                                  className="h-7 w-7 shrink-0 rounded object-cover border border-[#1F2A3D]"
+                                />
+                              ) : (
+                                renderFileIcon(file, 'h-4 w-4 shrink-0')
+                              )}
                               <span className="truncate max-w-[220px] sm:max-w-md">
                                 {file.name}
                               </span>

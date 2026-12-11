@@ -19,7 +19,9 @@ export interface DriveFile {
   messageIds: number[];
   isChunked: boolean;
   chunkSize: number;
-  /** Optional local preview URL (for newly uploaded images) */
+  /** Compact base64 thumbnail (e.g. data:image/webp;base64,...) persisted in index.json for grid previews */
+  thumbnail?: string;
+  /** Optional local preview URL (legacy fallback) */
   previewUrl?: string;
   /** Optional audio duration in seconds */
   durationSec?: number;

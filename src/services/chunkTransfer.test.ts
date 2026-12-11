@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   DownloadIntegrityError,
   MAX_CHUNK_SIZE,
+  computeThumbnailDimensions,
   downloadFileFromDrive,
   formatBytes,
   formatChunkFileName,
+  loadFileBlobFromDrive,
   planFileChunks,
   resolveChunkByteRanges,
   uploadFileToDrive,
@@ -146,6 +148,68 @@ test('downloadFileFromDrive blocks incomplete files and rejects truncated byte s
       assert.ok(err.message.includes('400/1000 bytes'));
       return true;
     }
+  );
+});
+
+test('computeThumbnailDimensions preserves aspect ratio within 180px ceiling without upscaling', () => {
+  assert.deepEqual(computeThumbnailDimensions(4000, 3000, 180), {
+    width: 180,
+    height: 135,
+  });
+  assert.deepEqual(computeThumbnailDimensions(1080, 1920, 180), {
+    width: 101,
+    height: 180,
+  });
+  assert.deepEqual(computeThumbnailDimensions(120, 90, 180), {
+    width: 120,
+    height: 90,
+  });
+});
+
+test('loadFileBlobFromDrive reassembles multi-chunk uncompressed images and verifies byte count', async () => {
+  const imageFile: DriveFile = {
+    id: 'img-1',
+    name: 'foto.png',
+    folderId: null,
+    size: 6,
+    mimeType: 'image/png',
+    createdAt: '2026-12-10T00:00:00Z',
+    messageIds: [901, 902],
+    isChunked: true,
+    chunkSize: 4,
+  };
+
+  const progressLog: number[] = [];
+  const blob = await loadFileBlobFromDrive({
+    file: imageFile,
+    downloadChunkFromTelegram: async ({messageId, onChunkData}) => {
+      if (messageId === 901) {
+        await onChunkData(new Uint8Array([1, 2, 3, 4]));
+      } else {
+        await onChunkData(new Uint8Array([5, 6]));
+      }
+    },
+    onProgress: (loaded) => progressLog.push(loaded),
+  });
+
+  assert.equal(blob.type, 'image/png');
+  assert.equal(blob.size, 6);
+  assert.deepEqual(Array.from(new Uint8Array(await blob.arrayBuffer())), [
+    1, 2, 3, 4, 5, 6,
+  ]);
+  assert.deepEqual(progressLog, [4, 6]);
+
+  // Truncated image stream must fail with DownloadIntegrityError
+  await assert.rejects(
+    async () => {
+      await loadFileBlobFromDrive({
+        file: imageFile,
+        downloadChunkFromTelegram: async ({onChunkData}) => {
+          await onChunkData(new Uint8Array([1, 2]));
+        },
+      });
+    },
+    (err: unknown) => err instanceof DownloadIntegrityError
   );
 });
 

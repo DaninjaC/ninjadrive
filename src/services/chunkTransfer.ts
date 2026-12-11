@@ -3,6 +3,9 @@ import {serializeCaptionMetadata} from './driveIndex';
 
 /** 256 MB mobile-safe chunk ceiling so blob.arrayBuffer() never exhausts Android/mobile WebView RAM */
 export const MAX_CHUNK_SIZE = 256 * 1024 * 1024;
+export const THUMBNAIL_MAX_DIMENSION = 180;
+export const THUMBNAIL_QUALITY = 0.65;
+const MAX_THUMBNAIL_DATA_URL_LENGTH = 36_000;
 
 export class DownloadIntegrityError extends Error {
   readonly code = 'DOWNLOAD_INTEGRITY_FAILED';
@@ -141,6 +144,142 @@ export function formatSpeed(bps: number): string {
   return `${formatBytes(bps)}/s`;
 }
 
+/**
+ * Pure aspect-fit thumbnail dimension calculator (caps largest edge at maxDimension without upscaling).
+ */
+export function computeThumbnailDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxDimension: number = THUMBNAIL_MAX_DIMENSION
+): {width: number; height: number} {
+  const safeW = Math.max(1, Math.round(naturalWidth));
+  const safeH = Math.max(1, Math.round(naturalHeight));
+  const safeMax = Math.max(1, Math.round(maxDimension));
+  const longest = Math.max(safeW, safeH);
+  if (longest <= safeMax) {
+    return {width: safeW, height: safeH};
+  }
+  const scale = safeMax / longest;
+  return {
+    width: Math.max(1, Math.round(safeW * scale)),
+    height: Math.max(1, Math.round(safeH * scale)),
+  };
+}
+
+/**
+ * Generates a lightweight (~3–6 KB) aspect-fit WebP (or JPEG fallback) base64 thumbnail
+ * using an offscreen HTML5 <canvas>. Never modifies the original File bytes uploaded to Telegram.
+ */
+export async function generateImageThumbnail(
+  file: File,
+  options?: {maxDimension?: number; quality?: number}
+): Promise<string | undefined> {
+  const mime = (file.type || guessMimeType(file.name)).toLowerCase();
+  if (!mime.startsWith('image/')) {
+    return undefined;
+  }
+  if (typeof document === 'undefined') {
+    return undefined;
+  }
+
+  const maxDimension = options?.maxDimension ?? THUMBNAIL_MAX_DIMENSION;
+  const quality = options?.quality ?? THUMBNAIL_QUALITY;
+
+  const encodeCanvas = (canvas: HTMLCanvasElement): string | undefined => {
+    try {
+      const webp = canvas.toDataURL('image/webp', quality);
+      if (
+        webp.startsWith('data:image/webp;') &&
+        webp.length <= MAX_THUMBNAIL_DATA_URL_LENGTH
+      ) {
+        return webp;
+      }
+    } catch {
+      // Fall through to JPEG encoding
+    }
+    try {
+      const jpeg = canvas.toDataURL('image/jpeg', quality);
+      if (
+        jpeg.startsWith('data:image/jpeg;') &&
+        jpeg.length <= MAX_THUMBNAIL_DATA_URL_LENGTH
+      ) {
+        return jpeg;
+      }
+      const compactJpeg = canvas.toDataURL('image/jpeg', 0.5);
+      if (
+        compactJpeg.startsWith('data:image/jpeg;') &&
+        compactJpeg.length <= MAX_THUMBNAIL_DATA_URL_LENGTH
+      ) {
+        return compactJpeg;
+      }
+    } catch {
+      // Canvas export blocked or unsupported
+    }
+    return undefined;
+  };
+
+  // Fast path: createImageBitmap (respects EXIF orientation & avoids extra DOM overhead)
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(file);
+      const {width, height} = computeThumbnailDimensions(
+        bitmap.width,
+        bitmap.height,
+        maxDimension
+      );
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bitmap, 0, 0, width, height);
+        const encoded = encodeCanvas(canvas);
+        if (encoded) return encoded;
+      }
+    } catch {
+      // Fall through to HTMLImageElement decoder
+    } finally {
+      bitmap?.close();
+    }
+  }
+
+  // Fallback path: HTMLImageElement + Object URL
+  if (typeof Image === 'undefined' || typeof URL === 'undefined') {
+    return undefined;
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = objectUrl;
+    });
+
+    const {width, height} = computeThumbnailDimensions(
+      img.naturalWidth || img.width,
+      img.naturalHeight || img.height,
+      maxDimension
+    );
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, width, height);
+    return encodeCanvas(canvas);
+  } catch {
+    return undefined;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export interface UploadCallbacks {
   onTaskUpdate: (task: TransferTask) => void;
 }
@@ -211,6 +350,12 @@ export async function uploadFileToDrive(params: {
 
   emitProgress(0, 'active', 1);
 
+  // Generate lightweight client-side thumbnail for images BEFORE uploading full uncompressed bytes
+  const effectiveMime = file.type || guessMimeType(file.name);
+  const thumbnail = effectiveMime.startsWith('image/')
+    ? await generateImageThumbnail(file)
+    : undefined;
+
   // Live Telegram MTProto upload with sequential File.slice() streaming and forceDocument: true
   const messageIds: number[] = [];
   let bytesCompletedPreviousChunks = 0;
@@ -229,7 +374,7 @@ export async function uploadFileToDrive(params: {
         part: chunk.part,
         total: chunk.total,
         size: file.size,
-        mime: file.type || guessMimeType(file.name),
+        mime: effectiveMime,
         id: fileId,
         cs: effectiveChunkSize,
       };
@@ -263,11 +408,12 @@ export async function uploadFileToDrive(params: {
       name: file.name,
       folderId,
       size: file.size,
-      mimeType: file.type || guessMimeType(file.name),
+      mimeType: effectiveMime,
       createdAt: new Date().toISOString(),
       messageIds,
       isChunked: chunks.length > 1,
       chunkSize: effectiveChunkSize,
+      ...(thumbnail ? {thumbnail} : {}),
     };
   } catch (error) {
     const failedPart = messageIds.length + 1;
@@ -459,6 +605,69 @@ export async function downloadFileFromDrive(params: {
   }
 }
 
+/**
+ * Downloads the full uncompressed file from Telegram into an in-memory Blob (e.g. for
+ * full-resolution lightbox preview), enforcing completeness & byte-count integrity checks.
+ */
+export async function loadFileBlobFromDrive(params: {
+  file: DriveFile;
+  downloadChunkFromTelegram: (opts: {
+    messageId: number;
+    onChunkData: (data: Uint8Array) => Promise<void>;
+  }) => Promise<void>;
+  onProgress?: (loadedBytes: number, totalBytes: number) => void;
+  signal?: AbortSignal;
+}): Promise<Blob> {
+  const {file, downloadChunkFromTelegram, onProgress, signal} = params;
+
+  if (file.incomplete) {
+    throw new DownloadIntegrityError(
+      `Imagem incompleta: apenas ${file.messageIds.length} de ${
+        file.expectedParts ?? '?'
+      } partes foram encontradas no Telegram.`
+    );
+  }
+  if (!file.messageIds || file.messageIds.length === 0) {
+    throw new DownloadIntegrityError(
+      `Nenhuma parte encontrada no Telegram para "${file.name}".`
+    );
+  }
+
+  const parts: BlobPart[] = [];
+  let loadedBytes = 0;
+
+  for (const msgId of file.messageIds) {
+    if (signal?.aborted) {
+      throw new DOMException('Carregamento cancelado.', 'AbortError');
+    }
+    await downloadChunkFromTelegram({
+      messageId: msgId,
+      onChunkData: async (chunk) => {
+        if (signal?.aborted) {
+          throw new DOMException('Carregamento cancelado.', 'AbortError');
+        }
+        const copy = new Uint8Array(chunk.byteLength);
+        copy.set(chunk);
+        parts.push(copy.buffer);
+        loadedBytes += chunk.byteLength;
+        onProgress?.(loadedBytes, Math.max(1, file.size));
+      },
+    });
+  }
+
+  if (file.size > 0 && loadedBytes !== file.size) {
+    throw new DownloadIntegrityError(
+      `Integridade da imagem falhou para "${file.name}": recebidos ${formatBytes(
+        loadedBytes
+      )} de ${formatBytes(file.size)} esperados (${loadedBytes}/${file.size} bytes).`
+    );
+  }
+
+  return new Blob(parts, {
+    type: file.mimeType || guessMimeType(file.name) || 'image/jpeg',
+  });
+}
+
 export function guessMimeType(fileName: string): string {
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
   const map: Record<string, string> = {
@@ -472,6 +681,9 @@ export function guessMimeType(fileName: string): string {
     jpeg: 'image/jpeg',
     png: 'image/png',
     webp: 'image/webp',
+    gif: 'image/gif',
+    bmp: 'image/bmp',
+    avif: 'image/avif',
     heic: 'image/heic',
     raw: 'image/x-dcraw',
     mp4: 'video/mp4',
