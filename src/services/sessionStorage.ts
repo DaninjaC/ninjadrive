@@ -1,7 +1,12 @@
-import type {AuthSession, SavedApiCredentials} from '../types/drive';
+import type {
+  AuthSession,
+  SavedApiCredentials,
+  StoredChannelRef,
+} from '../types/drive';
 
 export const SESSION_LOCAL_KEY = 'ninjadrive_persistent_session_v1';
 export const CREDENTIALS_LOCAL_KEY = 'ninjadrive_saved_credentials_v1';
+export const CHANNEL_LOCAL_KEY = 'ninjadrive_storage_channel_v1';
 export const LEGACY_AUTH_LOCAL_KEY = 'ninjadrive_auth_session_v1';
 
 const IDB_NAME = 'ninjadrive_auth_db';
@@ -9,6 +14,7 @@ const IDB_VERSION = 1;
 const IDB_STORE = 'auth_kv';
 const IDB_SESSION_KEY = 'session';
 const IDB_CREDENTIALS_KEY = 'credentials';
+const IDB_CHANNEL_KEY = 'storage_channel';
 
 export interface KeyValueStore {
   get: (key: string) => Promise<string | null>;
@@ -94,6 +100,38 @@ export function parseStoredCredentials(
       apiHash,
       phone,
     };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validates and normalizes a persisted Telegram channel pointer ({ channelId, accessHash }).
+ */
+export function parseStoredChannelRef(
+  raw: string | null
+): StoredChannelRef | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const channelId =
+      typeof parsed.channelId === 'string'
+        ? parsed.channelId.trim()
+        : typeof parsed.channelId === 'number'
+          ? String(parsed.channelId)
+          : '';
+    const accessHash =
+      typeof parsed.accessHash === 'string'
+        ? parsed.accessHash.trim()
+        : typeof parsed.accessHash === 'number'
+          ? String(parsed.accessHash)
+          : '';
+
+    if (!/^-?\d+$/.test(channelId) || !/^-?\d+$/.test(accessHash)) {
+      return null;
+    }
+    return {channelId, accessHash};
   } catch {
     return null;
   }
@@ -321,7 +359,51 @@ export function createSessionStorageEngine(
     await Promise.all([
       primaryStore.remove(SESSION_LOCAL_KEY),
       primaryStore.remove(LEGACY_AUTH_LOCAL_KEY),
+      primaryStore.remove(CHANNEL_LOCAL_KEY),
       secondaryStore.remove(IDB_SESSION_KEY),
+      secondaryStore.remove(IDB_CHANNEL_KEY),
+    ]);
+  };
+
+  const saveStorageChannelRef = async (
+    channelRef: StoredChannelRef
+  ): Promise<void> => {
+    const normalized: StoredChannelRef = {
+      channelId: channelRef.channelId.trim(),
+      accessHash: channelRef.accessHash.trim(),
+    };
+    const serialized = JSON.stringify(normalized);
+    await Promise.all([
+      primaryStore.set(CHANNEL_LOCAL_KEY, serialized),
+      secondaryStore.set(IDB_CHANNEL_KEY, serialized),
+    ]);
+  };
+
+  const loadStorageChannelRef = async (): Promise<StoredChannelRef | null> => {
+    const primaryRaw = await primaryStore.get(CHANNEL_LOCAL_KEY);
+    const primaryRef = parseStoredChannelRef(primaryRaw);
+    if (primaryRef) {
+      const secondaryRaw = await secondaryStore.get(IDB_CHANNEL_KEY);
+      if (!parseStoredChannelRef(secondaryRaw)) {
+        await secondaryStore.set(IDB_CHANNEL_KEY, JSON.stringify(primaryRef));
+      }
+      return primaryRef;
+    }
+
+    const secondaryRaw = await secondaryStore.get(IDB_CHANNEL_KEY);
+    const secondaryRef = parseStoredChannelRef(secondaryRaw);
+    if (secondaryRef) {
+      await primaryStore.set(CHANNEL_LOCAL_KEY, JSON.stringify(secondaryRef));
+      return secondaryRef;
+    }
+
+    return null;
+  };
+
+  const clearStorageChannelRef = async (): Promise<void> => {
+    await Promise.all([
+      primaryStore.remove(CHANNEL_LOCAL_KEY),
+      secondaryStore.remove(IDB_CHANNEL_KEY),
     ]);
   };
 
@@ -367,6 +449,9 @@ export function createSessionStorageEngine(
     saveCredentials,
     loadSavedApiCredentials,
     clearSavedApiCredentials,
+    saveStorageChannelRef,
+    loadStorageChannelRef,
+    clearStorageChannelRef,
   };
 }
 
@@ -382,3 +467,6 @@ export const clearPersistentSessionOnly =
 export const saveApiCredentials = defaultEngine.saveCredentials;
 export const loadSavedApiCredentials = defaultEngine.loadSavedApiCredentials;
 export const clearSavedApiCredentials = defaultEngine.clearSavedApiCredentials;
+export const saveStorageChannelRef = defaultEngine.saveStorageChannelRef;
+export const loadStorageChannelRef = defaultEngine.loadStorageChannelRef;
+export const clearStorageChannelRef = defaultEngine.clearStorageChannelRef;

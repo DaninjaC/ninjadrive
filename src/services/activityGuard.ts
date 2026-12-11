@@ -7,7 +7,7 @@ import type {
 } from '../types/drive';
 
 export const DEFAULT_CHECKIN_INTERVAL_DAYS: CheckInIntervalDays = 180;
-export const CHECKIN_INTERVAL_OPTIONS: CheckInIntervalDays[] = [90, 180, 365];
+export const CHECKIN_INTERVAL_OPTIONS: CheckInIntervalDays[] = [90, 180, 360];
 export const WARNING_THRESHOLD_DAYS = 15;
 
 const GUARD_STORAGE_KEY = 'ninjadrive_inactivity_guard_v2';
@@ -17,8 +17,11 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export function normalizeCheckInInterval(
   value: unknown
 ): CheckInIntervalDays {
-  if (value === 90 || value === 180 || value === 365) {
+  if (value === 90 || value === 180 || value === 360) {
     return value;
+  }
+  if (value === 365) {
+    return 360;
   }
   return DEFAULT_CHECKIN_INTERVAL_DAYS;
 }
@@ -36,7 +39,7 @@ export function computeNextCheckInDate(
 }
 
 /**
- * Computes explicit check-in status from `lastConfirmedAt` and `checkInIntervalDays` (90/180/365).
+ * Computes explicit check-in status from `lastConfirmedAt` and `checkInIntervalDays` (90/180/360).
  * Thresholds:
  *  - safe (emerald): > 15 days remaining -> "Ativo • Xd"
  *  - warning (amber): 1–15 days remaining -> "Check-in • Xd"

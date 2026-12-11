@@ -1,8 +1,16 @@
 import type {CaptionMetadata, DriveFile, TransferTask} from '../types/drive';
 import {serializeCaptionMetadata} from './driveIndex';
 
-/** 1.9 GB chunk ceiling (stays safely under Telegram's 2 GB non-Premium limit) */
-export const MAX_CHUNK_SIZE = 1900 * 1024 * 1024;
+/** 256 MB mobile-safe chunk ceiling so blob.arrayBuffer() never exhausts Android/mobile WebView RAM */
+export const MAX_CHUNK_SIZE = 256 * 1024 * 1024;
+
+export class DownloadIntegrityError extends Error {
+  readonly code = 'DOWNLOAD_INTEGRITY_FAILED';
+  constructor(message: string) {
+    super(message);
+    this.name = 'DownloadIntegrityError';
+  }
+}
 
 export interface ChunkPlanItem {
   part: number;
@@ -65,7 +73,7 @@ export function planFileChunks(
 
 /**
  * Resolves an arbitrary byte range [requestStart, requestEnd] (inclusive) across one or more
- * Telegram message chunks so HTTP 206 streaming can seek seamlessly across >1.9 GB files.
+ * Telegram message chunks using each file's stored chunkSize so files of any era seek seamlessly.
  */
 export function resolveChunkByteRanges(
   fileSize: number,
@@ -138,19 +146,23 @@ export interface UploadCallbacks {
 }
 
 /**
- * Uploads a File via GramJS using forceDocument: true and automatic 1.9 GB chunking.
+ * Uploads a File via GramJS using forceDocument: true and automatic mobile-safe 256 MB chunking.
+ * If any chunk fails in a multi-part upload, automatically cleans up already-uploaded orphan parts
+ * from TeleDrive_Storage via `deleteUploadedChunks`.
  */
 export async function uploadFileToDrive(params: {
   file: File;
   folderId: string | null;
   folderPath: string;
   taskId?: string;
+  chunkSize?: number;
   uploadChunkToTelegram: (opts: {
     blob: Blob;
     fileName: string;
     caption: string;
     onProgress: (ratio: number) => void;
   }) => Promise<number>;
+  deleteUploadedChunks?: (messageIds: number[]) => Promise<void>;
   onTaskUpdate: (task: TransferTask) => void;
 }): Promise<DriveFile> {
   const {
@@ -158,14 +170,18 @@ export async function uploadFileToDrive(params: {
     folderId,
     folderPath,
     taskId: providedTaskId,
+    chunkSize: customChunkSize,
     uploadChunkToTelegram,
+    deleteUploadedChunks,
     onTaskUpdate,
   } = params;
 
+  const effectiveChunkSize =
+    customChunkSize && customChunkSize > 0 ? customChunkSize : MAX_CHUNK_SIZE;
   const taskId =
     providedTaskId || `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const fileId = `file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const chunks = planFileChunks(file.size, MAX_CHUNK_SIZE);
+  const chunks = planFileChunks(file.size, effectiveChunkSize);
   const startedAt = Date.now();
 
   const emitProgress = (
@@ -212,6 +228,7 @@ export async function uploadFileToDrive(params: {
         size: file.size,
         mime: file.type || guessMimeType(file.name),
         id: fileId,
+        cs: effectiveChunkSize,
       };
       const caption = serializeCaptionMetadata(captionMeta);
 
@@ -220,7 +237,9 @@ export async function uploadFileToDrive(params: {
         fileName: chunkFileName,
         caption,
         onProgress: (ratio) => {
-          const currentChunkBytes = Math.round(chunk.size * Math.min(1, Math.max(0, ratio)));
+          const currentChunkBytes = Math.round(
+            chunk.size * Math.min(1, Math.max(0, ratio))
+          );
           emitProgress(
             bytesCompletedPreviousChunks + currentChunkBytes,
             'active',
@@ -245,16 +264,35 @@ export async function uploadFileToDrive(params: {
       createdAt: new Date().toISOString(),
       messageIds,
       isChunked: chunks.length > 1,
-      chunkSize: MAX_CHUNK_SIZE,
+      chunkSize: effectiveChunkSize,
     };
   } catch (error) {
-    emitProgress(
-      bytesCompletedPreviousChunks,
-      'error',
-      messageIds.length + 1,
-      error instanceof Error ? error.message : 'Erro durante o envio para o Telegram.'
-    );
-    throw error;
+    const failedPart = messageIds.length + 1;
+    const baseMsg =
+      error instanceof Error
+        ? error.message
+        : 'Erro durante o envio para o Telegram.';
+
+    let cleanupNote = '';
+    if (messageIds.length > 0 && deleteUploadedChunks) {
+      try {
+        await deleteUploadedChunks([...messageIds]);
+        cleanupNote = ` ${messageIds.length} ${
+          messageIds.length === 1 ? 'parte parcial foi removida' : 'partes parciais foram removidas'
+        } do canal.`;
+      } catch {
+        cleanupNote =
+          ' Aviso: não foi possível limpar as partes parciais já enviadas no canal.';
+      }
+    }
+
+    const finalMessage =
+      chunks.length > 1
+        ? `Falha na parte ${failedPart}/${chunks.length}: ${baseMsg}.${cleanupNote}`
+        : baseMsg;
+
+    emitProgress(bytesCompletedPreviousChunks, 'error', failedPart, finalMessage);
+    throw new Error(finalMessage);
   }
 }
 
@@ -265,14 +303,16 @@ interface SaveFilePickerWindow extends Window {
     createWritable: () => Promise<{
       write: (data: Blob | Uint8Array | ArrayBuffer) => Promise<void>;
       close: () => Promise<void>;
+      abort?: () => Promise<void>;
     }>;
   }>;
 }
 
 /**
- * Downloads a DriveFile sequentially across chunks.
- * Uses File System Access API (window.showSaveFilePicker) when available to stream directly to disk
- * without RAM spikes, falling back cleanly to Blob anchor download.
+ * Downloads a DriveFile sequentially across chunks with strict integrity verification:
+ * - Blocks downloading files marked `incomplete` so truncated files are never silently saved.
+ * - Verifies exact received byte count against `file.size` before finalizing disk write / Blob save.
+ * - Uses File System Access API when available, falling back cleanly to Blob anchor download.
  */
 export async function downloadFileFromDrive(params: {
   file: DriveFile;
@@ -310,16 +350,26 @@ export async function downloadFileFromDrive(params: {
     });
   };
 
+  if (file.incomplete) {
+    const msg = `Arquivo "${file.name}" está incompleto (${file.messageIds.length}/${
+      file.expectedParts ?? '?'
+    } partes encontradas no Telegram). O download foi interrompido para evitar salvar um arquivo corrompido.`;
+    emitProgress('error', 1, msg);
+    throw new DownloadIntegrityError(msg);
+  }
+
   emitProgress('active', 1);
+
+  let writable: {
+    write: (data: Blob | Uint8Array | ArrayBuffer) => Promise<void>;
+    close: () => Promise<void>;
+    abort?: () => Promise<void>;
+  } | null = null;
 
   try {
     // Check if File System Access API is available (not blocked in iframe/unsupported browsers)
     const pickerWindow =
       typeof window !== 'undefined' ? (window as SaveFilePickerWindow) : null;
-    let writable: {
-      write: (data: Blob | Uint8Array | ArrayBuffer) => Promise<void>;
-      close: () => Promise<void>;
-    } | null = null;
 
     if (pickerWindow?.showSaveFilePicker && window.self === window.top) {
       try {
@@ -360,9 +410,25 @@ export async function downloadFileFromDrive(params: {
       });
     }
 
+    // Strict byte-count integrity check before finalizing the file
+    if (file.size > 0 && transferredBytes !== file.size) {
+      if (writable) {
+        await writable.abort?.().catch(() => undefined);
+        writable = null;
+      }
+      throw new DownloadIntegrityError(
+        `Integridade do download falhou para "${file.name}": recebidos ${formatBytes(
+          transferredBytes
+        )} de ${formatBytes(
+          file.size
+        )} esperados (${transferredBytes}/${file.size} bytes). O arquivo não foi salvo para evitar corrupção.`
+      );
+    }
+
     if (writable) {
       await writable.close();
-    } else {
+      writable = null;
+    } else if (typeof document !== 'undefined') {
       const finalBlob = new Blob(blobParts, {
         type: file.mimeType || 'application/octet-stream',
       });
@@ -378,6 +444,9 @@ export async function downloadFileFromDrive(params: {
 
     emitProgress('completed', totalChunks);
   } catch (error) {
+    if (writable) {
+      await writable.abort?.().catch(() => undefined);
+    }
     emitProgress(
       'error',
       1,

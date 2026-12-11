@@ -1,5 +1,6 @@
 import React, {useState} from 'react';
 import {
+  AlertTriangle,
   Database,
   HardDrive,
   History,
@@ -30,17 +31,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onLogout,
 }) => {
   const [rebuilding, setRebuilding] = useState(false);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
+  const handleClose = () => {
+    setConfirmRebuild(false);
+    onClose();
+  };
+
   const handleRebuild = async () => {
     setRebuilding(true);
+    setConfirmRebuild(false);
     setStatusMessage(null);
     try {
       await onRebuildIndex();
       setStatusMessage(
-        'Índice reconstruído com sucesso a partir dos metadados das mensagens do canal.'
+        'Índice reconstruído com sucesso a partir de todo o histórico de mensagens do canal.'
       );
     } catch (error) {
       setStatusMessage(
@@ -60,10 +68,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       aria-modal="true"
       aria-labelledby="settings-modal-title"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) handleClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-xl border border-[#1F2A3D] bg-[#111827] p-6 shadow-2xl">
+      <div className="w-full max-w-lg rounded-xl border border-[#1F2A3D] bg-[#111827] p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between gap-4">
           <div>
             <h2
@@ -78,7 +86,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Fechar configurações"
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
           >
@@ -121,31 +129,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
               Cada bloco enviado ao canal{' '}
-              <span className="font-mono text-slate-300">{STORAGE_CHANNEL_TITLE}</span>{' '}
-              carrega metadados compactos em JSON na legenda. Se o arquivo{' '}
-              <span className="font-mono text-slate-300">index.json</span> fixado for
-              apagado ou corrompido, reconstrua toda a árvore de pastas a partir do
-              histórico de mensagens.
+              <span className="font-mono text-slate-300">
+                {STORAGE_CHANNEL_TITLE}
+              </span>{' '}
+              carrega metadados compactos em JSON na legenda. A reconstrução
+              percorre todo o histórico sem limite de mensagens e valida todas as
+              partes de arquivos divididos.
             </p>
 
-            <div className="mt-3 flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={rebuilding}
-                onClick={() => void handleRebuild()}
-                className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 transition-colors"
+            {confirmRebuild ? (
+              <div
+                role="alert"
+                className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-3"
               >
-                <History
-                  className={`h-3.5 w-3.5 ${rebuilding ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>
-                  {rebuilding
-                    ? 'Escaneando histórico...'
-                    : 'Reconstruir Índice do Histórico'}
-                </span>
-              </button>
-            </div>
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle
+                    className="h-4 w-4 shrink-0 text-amber-400 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <div className="text-xs leading-relaxed text-amber-100">
+                    <p className="font-semibold text-amber-300">
+                      Confirme antes de reconstruir o índice
+                    </p>
+                    <p className="mt-1 text-amber-100/90">
+                      Pastas vazias e renomeações ou movimentações feitas após o
+                      upload não ficam salvas nas legendas das mensagens do
+                      Telegram e serão perdidas ao sobrescrever o{' '}
+                      <span className="font-mono">index.json</span> atual. Os
+                      últimos 5 backups de índice continuam no canal.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={rebuilding}
+                    onClick={() => setConfirmRebuild(false)}
+                    className="rounded-lg border border-[#1F2A3D] bg-[#161F30] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={rebuilding}
+                    onClick={() => void handleRebuild()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50 transition-colors"
+                  >
+                    <History className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Confirmar reconstrução</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={rebuilding}
+                  onClick={() => setConfirmRebuild(true)}
+                  className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 transition-colors"
+                >
+                  <History
+                    className={`h-3.5 w-3.5 ${rebuilding ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {rebuilding
+                      ? 'Escaneando histórico completo...'
+                      : 'Reconstruir Índice do Histórico'}
+                  </span>
+                </button>
+              </div>
+            )}
 
             {statusMessage && (
               <p
@@ -161,7 +215,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="flex items-center justify-between gap-4 border-t border-[#1F2A3D] pt-4">
             <div className="flex items-center gap-2 text-xs text-slate-400">
               <HardDrive className="h-4 w-4 text-slate-500" aria-hidden="true" />
-              <span>Auto-Chunking ativo acima de 1,9 GB · Envio sem compressão</span>
+              <span>Auto-Chunking ativo acima de 256 MB · Envio sem compressão</span>
             </div>
 
             <button

@@ -3,6 +3,9 @@ export interface DriveFolder {
   name: string;
   parentId: string | null;
   createdAt: string;
+  updatedAt?: string;
+  /** ISO timestamp when soft-deleted into Lixeira */
+  trashedAt?: string;
 }
 
 export interface DriveFile {
@@ -12,6 +15,7 @@ export interface DriveFile {
   size: number;
   mimeType: string;
   createdAt: string;
+  updatedAt?: string;
   messageIds: number[];
   isChunked: boolean;
   chunkSize: number;
@@ -19,9 +23,15 @@ export interface DriveFile {
   previewUrl?: string;
   /** Optional audio duration in seconds */
   durationSec?: number;
+  /** ISO timestamp when soft-deleted into Lixeira */
+  trashedAt?: string;
+  /** Set during index rebuild if one or more parts in 1..total are missing */
+  incomplete?: boolean;
+  /** Expected total parts when reconstructed from captions */
+  expectedParts?: number;
 }
 
-export type CheckInIntervalDays = 90 | 180 | 365;
+export type CheckInIntervalDays = 90 | 180 | 360;
 
 export interface InactivityGuardConfig {
   lastConfirmedAt: string;
@@ -37,6 +47,9 @@ export interface DriveIndex {
   scheduledReminderMsgId?: number | null;
   folders: DriveFolder[];
   files: DriveFile[];
+  /** Deletion tombstones (ID -> ISO timestamp) to prevent resurrection across devices */
+  deletedFileIds?: Record<string, string>;
+  deletedFolderIds?: Record<string, string>;
 }
 
 export interface CaptionMetadata {
@@ -54,9 +67,11 @@ export interface CaptionMetadata {
   mime?: string;
   /** Optional stable file ID */
   id?: string;
+  /** Chunk size in bytes used when slicing this file */
+  cs?: number;
 }
 
-export type QuickFilter = 'all' | 'audio' | 'photos' | 'documents';
+export type QuickFilter = 'all' | 'audio' | 'photos' | 'documents' | 'trash';
 
 export type ViewMode = 'grid' | 'list';
 
@@ -76,6 +91,11 @@ export interface SavedApiCredentials {
   apiId: number;
   apiHash: string;
   phone?: string;
+}
+
+export interface StoredChannelRef {
+  channelId: string;
+  accessHash: string;
 }
 
 export interface TransferTask {

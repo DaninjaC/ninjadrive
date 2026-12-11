@@ -1,17 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CHECKIN_INTERVAL_OPTIONS,
   DEFAULT_CHECKIN_INTERVAL_DAYS,
   WARNING_THRESHOLD_DAYS,
   buildGoogleCalendarReminderUrl,
   computeInactivityStatus,
   computeNextCheckInDate,
+  normalizeCheckInInterval,
   resolveGuardConfig,
 } from './activityGuard';
 
-test('computeInactivityStatus handles emerald (>15d), amber (<=15d), and pulsing red (overdue) across 90/180/365d intervals', () => {
+test('computeInactivityStatus handles emerald (>15d), amber (<=15d), and pulsing red (overdue) across 90/180/360d intervals', () => {
   assert.equal(DEFAULT_CHECKIN_INTERVAL_DAYS, 180);
+  assert.deepEqual(CHECKIN_INTERVAL_OPTIONS, [90, 180, 360]);
   assert.equal(WARNING_THRESHOLD_DAYS, 15);
+  assert.equal(normalizeCheckInInterval(360), 360);
+  assert.equal(normalizeCheckInInterval(365), 360); // legacy migration
 
   const now = new Date('2026-12-10T12:00:00Z');
 
@@ -43,10 +48,10 @@ test('computeInactivityStatus handles emerald (>15d), amber (<=15d), and pulsing
   assert.equal(fifteenLeft.daysRemaining, 15);
   assert.equal(fifteenLeft.compactLabel, 'Check-in • 15d');
 
-  // 365-day cycle with 10 days remaining -> amber "Check-in • 10d"
+  // 360-day cycle with 10 days remaining -> amber "Check-in • 10d"
   const tenLeftAnnual = computeInactivityStatus(
-    new Date(now.getTime() - 355 * 86400000 - 1000).toISOString(),
-    365,
+    new Date(now.getTime() - 350 * 86400000 - 1000).toISOString(),
+    360,
     now
   );
   assert.equal(tenLeftAnnual.level, 'warning');

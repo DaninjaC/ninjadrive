@@ -126,3 +126,26 @@ test('ignores legacy Demo Mode sessions and migrates valid legacy live sessions'
   assert.equal(primary.data.has(LEGACY_AUTH_LOCAL_KEY), false);
   assert.ok(secondary.data.has('session'));
 });
+
+test('persists channelId and accessHash redundantly, self-heals, and clears on logout', async () => {
+  const primary = createMemoryStore();
+  const secondary = createMemoryStore();
+  const engine = createSessionStorageEngine(primary, secondary);
+
+  await engine.saveStorageChannelRef({
+    channelId: '2147483649',
+    accessHash: '-8849201928374651234',
+  });
+
+  // Simulate primary store evicted -> must recover from secondary IndexedDB
+  primary.data.clear();
+  const recovered = await engine.loadStorageChannelRef();
+  assert.deepEqual(recovered, {
+    channelId: '2147483649',
+    accessHash: '-8849201928374651234',
+  });
+
+  // Explicit logout must clear channel ref so another account does not reuse it
+  await engine.clearPersistentSessionOnly();
+  assert.equal(await engine.loadStorageChannelRef(), null);
+});

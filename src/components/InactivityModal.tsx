@@ -5,6 +5,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Loader2,
+  RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -20,9 +21,11 @@ interface InactivityModalProps {
   isOpen: boolean;
   status: InactivityStatus;
   scheduledReminderMsgId: number | null;
+  reminderWarning?: string | null;
   onClose: () => void;
   onSelectInterval: (days: CheckInIntervalDays) => void;
   onConfirmActivity: (intervalDays: CheckInIntervalDays) => Promise<void>;
+  onRetryScheduleReminder?: (intervalDays: CheckInIntervalDays) => Promise<void>;
   onTestAlert: (intervalDays: CheckInIntervalDays) => Promise<void>;
 }
 
@@ -30,15 +33,18 @@ export const InactivityModal: React.FC<InactivityModalProps> = ({
   isOpen,
   status,
   scheduledReminderMsgId,
+  reminderWarning,
   onClose,
   onSelectInterval,
   onConfirmActivity,
+  onRetryScheduleReminder,
   onTestAlert,
 }) => {
   const [selectedInterval, setSelectedInterval] = useState<CheckInIntervalDays>(
     status.checkInIntervalDays
   );
   const [confirming, setConfirming] = useState(false);
+  const [retryingReminder, setRetryingReminder] = useState(false);
   const [testingAlert, setTestingAlert] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -72,7 +78,7 @@ export const InactivityModal: React.FC<InactivityModalProps> = ({
 
   if (!isOpen) return null;
 
-  const isBusy = confirming || testingAlert;
+  const isBusy = confirming || retryingReminder || testingAlert;
 
   const badgeStyle =
     previewStatus.level === 'safe'
@@ -102,10 +108,27 @@ export const InactivityModal: React.FC<InactivityModalProps> = ({
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : 'Não foi possível agendar a cobrança no Telegram.'
+          : 'Não foi possível confirmar sua atividade.'
       );
     } finally {
       setConfirming(false);
+    }
+  };
+
+  const handleRetryReminderClick = async () => {
+    if (!onRetryScheduleReminder) return;
+    setRetryingReminder(true);
+    setErrorMsg(null);
+    try {
+      await onRetryScheduleReminder(selectedInterval);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível reagendar o lembrete no Telegram.'
+      );
+    } finally {
+      setRetryingReminder(false);
     }
   };
 
@@ -256,7 +279,7 @@ export const InactivityModal: React.FC<InactivityModalProps> = ({
                   ? '3 meses'
                   : days === 180
                     ? '6 meses'
-                    : '1 ano';
+                    : '~1 ano';
               return (
                 <button
                   key={days}
@@ -336,6 +359,44 @@ export const InactivityModal: React.FC<InactivityModalProps> = ({
             </span>
           </p>
         </div>
+
+        {reminderWarning && (
+          <div
+            role="alert"
+            className="mt-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-[11px] leading-relaxed text-amber-200"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle
+                className="h-3.5 w-3.5 shrink-0 text-amber-400 mt-0.5"
+                aria-hidden="true"
+              />
+              <span>{reminderWarning}</span>
+            </div>
+            {onRetryScheduleReminder && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleRetryReminderClick()}
+                className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-60 transition-colors"
+              >
+                {retryingReminder ? (
+                  <>
+                    <Loader2
+                      className="h-3 w-3 animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span>Agendando lembrete...</span>
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                    <span>Tentar agendar lembrete novamente</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        )}
 
         {errorMsg && (
           <div

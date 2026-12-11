@@ -33,8 +33,48 @@ async function handleServiceWorkerRangeRequest(event: MessageEvent): Promise<voi
   }
 
   try {
-    const totalSize = Math.max(1, file.size);
-    const start = Math.max(0, Math.min(data.start || 0, totalSize - 1));
+    const totalSize = Math.max(0, file.size);
+    const rawStart =
+      typeof data.start === 'number' && data.start >= 0 ? data.start : 0;
+
+    if (totalSize === 0) {
+      const empty = new Uint8Array(0);
+      replyPort.postMessage(
+        {
+          buffer: empty.buffer,
+          start: 0,
+          end: 0,
+          totalSize: 0,
+          mimeType: file.mimeType || 'audio/mpeg',
+        },
+        [empty.buffer]
+      );
+      return;
+    }
+
+    if (rawStart >= totalSize) {
+      if (data.hasRange) {
+        replyPort.postMessage({
+          error: 'Faixa de bytes fora do tamanho do arquivo.',
+          status: 416,
+        });
+      } else {
+        const empty = new Uint8Array(0);
+        replyPort.postMessage(
+          {
+            buffer: empty.buffer,
+            start: totalSize,
+            end: totalSize,
+            totalSize,
+            mimeType: file.mimeType || 'audio/mpeg',
+          },
+          [empty.buffer]
+        );
+      }
+      return;
+    }
+
+    const start = rawStart;
     const requestedEnd =
       typeof data.end === 'number'
         ? Math.min(data.end, start + DEFAULT_RANGE_WINDOW - 1)

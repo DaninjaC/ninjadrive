@@ -1,5 +1,12 @@
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {Menu, PanelLeftOpen, RefreshCw} from 'lucide-react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  AlertTriangle,
+  FolderPlus,
+  LogOut,
+  Menu,
+  PanelLeftOpen,
+  RefreshCw,
+} from 'lucide-react';
 import type {
   AuthSession,
   CheckInIntervalDays,
@@ -22,6 +29,10 @@ import {SendToTelegramModal} from './components/SendToTelegramModal';
 import {OfflineBanner} from './components/PWAInstallButton';
 import ninjaIcon from './assets/images/icone_ninja.png';
 import {
+  IndexReadError,
+  STORAGE_CHANNEL_TITLE,
+  StorageChannelNotFoundError,
+  createNewStorageChannel,
   deleteTelegramFileMessages,
   disconnectTelegramClient,
   loadDriveIndexFromTelegram,
@@ -40,9 +51,17 @@ import {
 import {
   collectFolderMessageIds,
   collectSubtreeFolderIds,
+  emptyTrash,
   getFolderPath,
   isAudioFile,
   isDescendantFolder,
+  isTrashedItem,
+  permanentlyDeleteFile,
+  permanentlyDeleteFolder,
+  restoreFile,
+  restoreFolder,
+  softDeleteFile,
+  softDeleteFolder,
 } from './services/driveIndex';
 import {
   downloadFileFromDrive,
@@ -61,12 +80,25 @@ import {
   scheduleCapacitorInactivityNotification,
   scheduleCapacitorTestNotification,
 } from './services/activityGuard';
+import {createSerializedTaskQueue} from './services/saveQueue';
+
+type BootIssue =
+  | {type: 'channel-missing'}
+  | {type: 'index-read-failed'; message: string};
+
+interface PersistentSaveError {
+  message: string;
+  retry: () => void;
+}
 
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [driveIndex, setDriveIndex] = useState<DriveIndex | null>(null);
   const [booting, setBooting] = useState(true);
+  const [bootIssue, setBootIssue] = useState<BootIssue | null>(null);
+  const [bootActionBusy, setBootActionBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [saveError, setSaveError] = useState<PersistentSaveError | null>(null);
 
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
@@ -74,12 +106,31 @@ export default function App() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [inactivityModalOpen, setInactivityModalOpen] = useState(false);
+  const [inactivityReminderWarning, setInactivityReminderWarning] = useState<
+    string | null
+  >(null);
 
   const [transfers, setTransfers] = useState<TransferTask[]>([]);
   const [currentTrack, setCurrentTrack] = useState<DriveFile | null>(null);
   const [playbackQueue, setPlaybackQueue] = useState<DriveFile[] | null>(null);
   const [sendTarget, setSendTarget] = useState<SendTelegramTarget | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Refs synced immediately so queued index commits & long uploads never read stale closures
+  const sessionRef = useRef<AuthSession | null>(null);
+  const driveIndexRef = useRef<DriveIndex | null>(null);
+  const saveQueueRef = useRef(createSerializedTaskQueue());
+  const pendingSyncCountRef = useRef(0);
+
+  const setSessionSynced = useCallback((next: AuthSession | null) => {
+    sessionRef.current = next;
+    setSession(next);
+  }, []);
+
+  const setDriveIndexSynced = useCallback((next: DriveIndex | null) => {
+    driveIndexRef.current = next;
+    setDriveIndex(next);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -96,10 +147,12 @@ export default function App() {
     void initializeAudioServiceWorker();
   }, []);
 
-  // Keep Service Worker audio bridge synchronized with latest files
+  // Keep Service Worker audio bridge synchronized with active (non-trashed) files
   useEffect(() => {
     if (driveIndex && session) {
-      registerStreamableFiles(driveIndex.files);
+      registerStreamableFiles(
+        driveIndex.files.filter((f) => !isTrashedItem(f))
+      );
     }
   }, [driveIndex, session]);
 
@@ -122,6 +175,42 @@ export default function App() {
     return hydrated;
   }, []);
 
+  const loadIndexOrReportBootIssue = useCallback(
+    async (
+      activeSession: AuthSession,
+      options?: {forceDialogSearch?: boolean}
+    ): Promise<boolean> => {
+      try {
+        const remoteIndex = hydrateIndexWithGuard(
+          await loadDriveIndexFromTelegram(options)
+        );
+        setSessionSynced(activeSession);
+        setDriveIndexSynced(remoteIndex);
+        setBootIssue(null);
+        setSaveError(null);
+        return true;
+      } catch (err) {
+        if (err instanceof StorageChannelNotFoundError) {
+          setSessionSynced(activeSession);
+          setDriveIndexSynced(null);
+          setBootIssue({type: 'channel-missing'});
+          return false;
+        }
+        if (err instanceof IndexReadError) {
+          setSessionSynced(activeSession);
+          setDriveIndexSynced(null);
+          setBootIssue({
+            type: 'index-read-failed',
+            message: err.message,
+          });
+          return false;
+        }
+        throw err;
+      }
+    },
+    [hydrateIndexWithGuard, setDriveIndexSynced, setSessionSynced]
+  );
+
   // Persistent Auto-Login: restores redundant session from localStorage/IndexedDB and reconnects MTProto
   useEffect(() => {
     let active = true;
@@ -134,17 +223,15 @@ export default function App() {
 
       try {
         await resumeTelegramSession(saved);
-        const remoteIndex = hydrateIndexWithGuard(
-          await loadDriveIndexFromTelegram()
-        );
-        if (active) {
-          setSession(saved);
-          setDriveIndex(remoteIndex);
-        }
+        if (!active) return;
+        await loadIndexOrReportBootIssue(saved);
       } catch (err) {
         await disconnectTelegramClient();
         await clearPersistentSessionOnly();
         if (active) {
+          setSessionSynced(null);
+          setDriveIndexSynced(null);
+          setBootIssue(null);
           showToast(
             err instanceof Error
               ? err.message
@@ -160,29 +247,113 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [hydrateIndexWithGuard, showToast]);
+  }, [
+    loadIndexOrReportBootIssue,
+    setDriveIndexSynced,
+    setSessionSynced,
+    showToast,
+  ]);
 
-  const commitIndexChange = useCallback(
-    async (updater: (prev: DriveIndex) => DriveIndex) => {
-      if (!session || !driveIndex) return;
-      const optimistic: DriveIndex = updater(driveIndex);
-      setDriveIndex(optimistic);
-
+  const retryPersistCurrentIndex = useCallback(async (): Promise<boolean> => {
+    return saveQueueRef.current.enqueue(async () => {
+      if (!sessionRef.current || !driveIndexRef.current) return false;
+      pendingSyncCountRef.current += 1;
       setSyncing(true);
       try {
-        const mergedRemote = await saveDriveIndexToTelegram(optimistic);
-        setDriveIndex(mergedRemote);
+        const latestSnapshot = driveIndexRef.current;
+        const mergedRemote = await saveDriveIndexToTelegram(latestSnapshot);
+        setDriveIndexSynced(mergedRemote);
+        setSaveError(null);
+        showToast('Índice salvo no Telegram com sucesso.');
+        return true;
       } catch (err) {
-        showToast(
+        const message =
           err instanceof Error
-            ? `Erro ao sincronizar index.json: ${err.message}`
-            : 'Falha ao salvar alterações no Telegram.'
-        );
+            ? `Falha ao salvar index.json no Telegram: ${err.message}`
+            : 'Falha ao salvar index.json no Telegram.';
+        setSaveError({
+          message,
+          retry: () => {
+            void retryPersistCurrentIndex();
+          },
+        });
+        return false;
       } finally {
-        setSyncing(false);
+        pendingSyncCountRef.current = Math.max(
+          0,
+          pendingSyncCountRef.current - 1
+        );
+        if (pendingSyncCountRef.current === 0) {
+          setSyncing(false);
+        }
       }
+    });
+  }, [setDriveIndexSynced, showToast]);
+
+  /**
+   * Serialized index commit queue:
+   * - Always reads the latest driveIndex from driveIndexRef.current inside the queue (no stale closures).
+   * - Retries 2x with 2s backoff via saveDriveIndexToTelegram.
+   * - On failure: shows a persistent top error banner with retry action and reverts optimistic state
+   *   for non-upload mutations (uploads keep entries in memory so retry saves them safely).
+   */
+  const commitIndexChange = useCallback(
+    async (
+      updater: (prev: DriveIndex) => DriveIndex,
+      options?: {revertOnFailure?: boolean}
+    ): Promise<boolean> => {
+      const revertOnFailure = options?.revertOnFailure ?? true;
+
+      return saveQueueRef.current.enqueue(async () => {
+        const activeSession = sessionRef.current;
+        const baseIndex = driveIndexRef.current;
+        if (!activeSession || !baseIndex) return false;
+
+        const optimistic = updater(baseIndex);
+        setDriveIndexSynced(optimistic);
+
+        pendingSyncCountRef.current += 1;
+        setSyncing(true);
+        try {
+          const mergedRemote = await saveDriveIndexToTelegram(optimistic);
+          setDriveIndexSynced(mergedRemote);
+          setSaveError(null);
+          return true;
+        } catch (err) {
+          const message =
+            err instanceof Error
+              ? `Falha ao salvar index.json no Telegram: ${err.message}`
+              : 'Falha ao salvar alterações no Telegram.';
+
+          if (revertOnFailure) {
+            setDriveIndexSynced(baseIndex);
+            setSaveError({
+              message: `${message} A alteração local foi revertida para proteger seu índice.`,
+              retry: () => {
+                void commitIndexChange(updater, options);
+              },
+            });
+          } else {
+            setSaveError({
+              message: `${message} Os arquivos enviados continuam no canal — salve o índice novamente para registrá-los.`,
+              retry: () => {
+                void retryPersistCurrentIndex();
+              },
+            });
+          }
+          return false;
+        } finally {
+          pendingSyncCountRef.current = Math.max(
+            0,
+            pendingSyncCountRef.current - 1
+          );
+          if (pendingSyncCountRef.current === 0) {
+            setSyncing(false);
+          }
+        }
+      });
     },
-    [session, driveIndex, showToast]
+    [retryPersistCurrentIndex, setDriveIndexSynced]
   );
 
   const upsertTransfer = useCallback((task: TransferTask) => {
@@ -196,12 +367,13 @@ export default function App() {
   }, []);
 
   const handleTelegramAuthenticated = async (newSession: AuthSession) => {
-    setSession(newSession);
+    setSessionSynced(newSession);
     setBooting(true);
     try {
-      const loaded = hydrateIndexWithGuard(await loadDriveIndexFromTelegram());
-      setDriveIndex(loaded);
-      showToast('Conectado ao canal TeleDrive_Storage com sucesso.');
+      const loaded = await loadIndexOrReportBootIssue(newSession);
+      if (loaded) {
+        showToast(`Conectado ao canal ${STORAGE_CHANNEL_TITLE} com sucesso.`);
+      }
     } catch (err) {
       showToast(
         err instanceof Error
@@ -210,76 +382,159 @@ export default function App() {
       );
       await disconnectTelegramClient();
       await clearPersistentSessionOnly();
-      setSession(null);
+      setSessionSynced(null);
+      setDriveIndexSynced(null);
+      setBootIssue(null);
     } finally {
       setBooting(false);
+    }
+  };
+
+  const handleRetryChannelSearch = async () => {
+    const activeSession = sessionRef.current;
+    if (!activeSession) return;
+    setBootActionBusy(true);
+    try {
+      const loaded = await loadIndexOrReportBootIssue(activeSession, {
+        forceDialogSearch: true,
+      });
+      if (loaded) {
+        showToast(`Canal ${STORAGE_CHANNEL_TITLE} localizado com sucesso.`);
+      } else {
+        showToast(
+          `Canal ${STORAGE_CHANNEL_TITLE} ainda não encontrado nos chats ativos ou arquivados.`
+        );
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao buscar canal no Telegram.'
+      );
+    } finally {
+      setBootActionBusy(false);
+    }
+  };
+
+  const handleConfirmCreateChannel = async () => {
+    const activeSession = sessionRef.current;
+    if (!activeSession) return;
+    setBootActionBusy(true);
+    try {
+      await createNewStorageChannel();
+      const loaded = await loadIndexOrReportBootIssue(activeSession);
+      if (loaded) {
+        showToast(`Novo canal ${STORAGE_CHANNEL_TITLE} criado com sucesso.`);
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : `Erro ao criar canal ${STORAGE_CHANNEL_TITLE}.`
+      );
+    } finally {
+      setBootActionBusy(false);
+    }
+  };
+
+  const handleRetryReadIndex = async () => {
+    const activeSession = sessionRef.current;
+    if (!activeSession) return;
+    setBootActionBusy(true);
+    try {
+      const loaded = await loadIndexOrReportBootIssue(activeSession);
+      if (loaded) {
+        showToast('Índice carregado com sucesso.');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Falha ao tentar ler o índice novamente.'
+      );
+    } finally {
+      setBootActionBusy(false);
     }
   };
 
   const handleLogout = async () => {
     await disconnectTelegramClient();
     await clearPersistentSessionOnly();
-    setSession(null);
-    setDriveIndex(null);
+    setSessionSynced(null);
+    setDriveIndexSynced(null);
+    setBootIssue(null);
+    setSaveError(null);
     setCurrentTrack(null);
     setPlaybackQueue(null);
     setTransfers([]);
     setSettingsOpen(false);
     setInactivityModalOpen(false);
+    setInactivityReminderWarning(null);
     setCurrentFolderId(null);
     setQuickFilter('all');
     showToast('Sessão encerrada. Suas chaves API foram mantidas para reconexão.');
   };
 
   const handleCreateFolder = (name: string, parentId: string | null) => {
+    const nowIso = new Date().toISOString();
     const newFolder: DriveFolder = {
       id: `folder-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name,
       parentId,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
     void commitIndexChange((prev) => ({
       ...prev,
+      lastActivityAt: nowIso,
       folders: [...prev.folders, newFolder],
-    }));
-    showToast(`Pasta "${name}" criada.`);
+    })).then((ok) => {
+      if (ok) showToast(`Pasta "${name}" criada.`);
+    });
   };
 
   const handleRenameFolder = (folderId: string, newName: string) => {
+    const nowIso = new Date().toISOString();
     void commitIndexChange((prev) => ({
       ...prev,
+      lastActivityAt: nowIso,
       folders: prev.folders.map((f) =>
-        f.id === folderId ? {...f, name: newName} : f
+        f.id === folderId ? {...f, name: newName, updatedAt: nowIso} : f
       ),
-    }));
-    showToast(`Pasta renomeada para "${newName}".`);
+    })).then((ok) => {
+      if (ok) showToast(`Pasta renomeada para "${newName}".`);
+    });
   };
 
   const handleMoveFolder = (
     folderId: string,
     targetParentId: string | null
   ) => {
-    if (!driveIndex) return;
-    if (isDescendantFolder(targetParentId, folderId, driveIndex.folders)) {
+    const current = driveIndexRef.current;
+    if (!current) return;
+    if (isDescendantFolder(targetParentId, folderId, current.folders)) {
       showToast('Não é possível mover uma pasta para dentro dela mesma.');
       return;
     }
+    const nowIso = new Date().toISOString();
     void commitIndexChange((prev) => ({
       ...prev,
+      lastActivityAt: nowIso,
       folders: prev.folders.map((f) =>
-        f.id === folderId ? {...f, parentId: targetParentId} : f
+        f.id === folderId
+          ? {...f, parentId: targetParentId, updatedAt: nowIso}
+          : f
       ),
-    }));
-    showToast('Pasta movida com sucesso.');
+    })).then((ok) => {
+      if (ok) showToast('Pasta movida com sucesso.');
+    });
   };
 
-  const handleDeleteFolder = (folderId: string) => {
-    if (!driveIndex || !session) return;
-    const subtreeIds = collectSubtreeFolderIds(folderId, driveIndex.folders);
-    const affectedFiles = driveIndex.files.filter(
-      (f) => f.folderId && subtreeIds.has(f.folderId)
-    );
-    const messageIdsToDelete = affectedFiles.flatMap((f) => f.messageIds);
+  // Soft-delete: moves folder subtree to 30-day Lixeira WITHOUT deleting Telegram messages yet
+  const handleSoftDeleteFolder = (folderId: string) => {
+    const current = driveIndexRef.current;
+    if (!current || !sessionRef.current) return;
+    const subtreeIds = collectSubtreeFolderIds(folderId, current.folders);
 
     if (currentFolderId && subtreeIds.has(currentFolderId)) {
       setCurrentFolderId(null);
@@ -292,66 +547,162 @@ export default function App() {
       setCurrentTrack(null);
     }
 
-    if (messageIdsToDelete.length > 0) {
-      void deleteTelegramFileMessages(messageIdsToDelete).catch(() => undefined);
-    }
+    const nowIso = new Date().toISOString();
+    void commitIndexChange((prev) =>
+      softDeleteFolder(prev, folderId, nowIso)
+    ).then((ok) => {
+      if (ok) showToast('Pasta movida para a Lixeira (30 dias).');
+    });
+  };
 
-    void commitIndexChange((prev) => ({
-      ...prev,
-      folders: prev.folders.filter((f) => !subtreeIds.has(f.id)),
-      files: prev.files.filter(
-        (f) => !(f.folderId && subtreeIds.has(f.folderId))
-      ),
-    }));
-    showToast('Pasta removida.');
+  const handleRestoreFolder = (folderId: string) => {
+    const nowIso = new Date().toISOString();
+    void commitIndexChange((prev) =>
+      restoreFolder(prev, folderId, nowIso)
+    ).then((ok) => {
+      if (ok) showToast('Pasta restaurada da Lixeira.');
+    });
+  };
+
+  // Permanent delete: writes tombstones first, then revokes Telegram messages ONLY after index save succeeds
+  const handlePermanentDeleteFolder = (folderId: string) => {
+    const nowIso = new Date().toISOString();
+    let messageIdsToDelete: number[] = [];
+
+    void commitIndexChange((prev) => {
+      const result = permanentlyDeleteFolder(prev, folderId, nowIso);
+      messageIdsToDelete = result.messageIdsToDelete;
+      return result.nextIndex;
+    }).then(async (ok) => {
+      if (!ok) return;
+      if (messageIdsToDelete.length > 0) {
+        try {
+          await deleteTelegramFileMessages(messageIdsToDelete);
+        } catch {
+          showToast(
+            'Pasta removida do índice, mas algumas mensagens no Telegram não puderam ser apagadas.'
+          );
+          return;
+        }
+      }
+      showToast('Pasta excluída permanentemente.');
+    });
   };
 
   const handleRenameFile = (fileId: string, newName: string) => {
+    const nowIso = new Date().toISOString();
     void commitIndexChange((prev) => ({
       ...prev,
+      lastActivityAt: nowIso,
       files: prev.files.map((f) =>
-        f.id === fileId ? {...f, name: newName} : f
+        f.id === fileId ? {...f, name: newName, updatedAt: nowIso} : f
       ),
-    }));
-    if (currentTrack?.id === fileId) {
-      setCurrentTrack((prev) => (prev ? {...prev, name: newName} : null));
-    }
-    showToast(`Arquivo renomeado para "${newName}".`);
+    })).then((ok) => {
+      if (ok) {
+        if (currentTrack?.id === fileId) {
+          setCurrentTrack((prev) => (prev ? {...prev, name: newName} : null));
+        }
+        showToast(`Arquivo renomeado para "${newName}".`);
+      }
+    });
   };
 
   const handleMoveFile = (fileId: string, targetFolderId: string | null) => {
+    const nowIso = new Date().toISOString();
     void commitIndexChange((prev) => ({
       ...prev,
+      lastActivityAt: nowIso,
       files: prev.files.map((f) =>
-        f.id === fileId ? {...f, folderId: targetFolderId} : f
+        f.id === fileId
+          ? {...f, folderId: targetFolderId, updatedAt: nowIso}
+          : f
       ),
-    }));
-    showToast('Arquivo movido com sucesso.');
+    })).then((ok) => {
+      if (ok) showToast('Arquivo movido com sucesso.');
+    });
   };
 
-  const handleDeleteFile = (fileId: string) => {
-    if (!driveIndex || !session) return;
-    const target = driveIndex.files.find((f) => f.id === fileId);
+  // Soft-delete: moves file to 30-day Lixeira WITHOUT deleting Telegram messages yet
+  const handleSoftDeleteFile = (fileId: string) => {
+    if (!driveIndexRef.current || !sessionRef.current) return;
     if (currentTrack?.id === fileId) {
       setCurrentTrack(null);
     }
-    if (target) {
-      void deleteTelegramFileMessages(target.messageIds).catch(() => undefined);
-    }
-    void commitIndexChange((prev) => ({
-      ...prev,
-      files: prev.files.filter((f) => f.id !== fileId),
-    }));
-    showToast('Arquivo excluído.');
+    const nowIso = new Date().toISOString();
+    void commitIndexChange((prev) => softDeleteFile(prev, fileId, nowIso)).then(
+      (ok) => {
+        if (ok) showToast('Arquivo movido para a Lixeira (30 dias).');
+      }
+    );
+  };
+
+  const handleRestoreFile = (fileId: string) => {
+    const nowIso = new Date().toISOString();
+    void commitIndexChange((prev) => restoreFile(prev, fileId, nowIso)).then(
+      (ok) => {
+        if (ok) showToast('Arquivo restaurado da Lixeira.');
+      }
+    );
+  };
+
+  // Permanent delete: writes tombstone first, then revokes Telegram messages ONLY after index save succeeds
+  const handlePermanentDeleteFile = (fileId: string) => {
+    const nowIso = new Date().toISOString();
+    let messageIdsToDelete: number[] = [];
+
+    void commitIndexChange((prev) => {
+      const result = permanentlyDeleteFile(prev, fileId, nowIso);
+      messageIdsToDelete = result.messageIdsToDelete;
+      return result.nextIndex;
+    }).then(async (ok) => {
+      if (!ok) return;
+      if (messageIdsToDelete.length > 0) {
+        try {
+          await deleteTelegramFileMessages(messageIdsToDelete);
+        } catch {
+          showToast(
+            'Arquivo removido do índice, mas a mensagem no Telegram não pôde ser apagada.'
+          );
+          return;
+        }
+      }
+      showToast('Arquivo excluído permanentemente.');
+    });
+  };
+
+  const handleEmptyTrash = () => {
+    const nowIso = new Date().toISOString();
+    let messageIdsToDelete: number[] = [];
+
+    void commitIndexChange((prev) => {
+      const result = emptyTrash(prev, nowIso);
+      messageIdsToDelete = result.messageIdsToDelete;
+      return result.nextIndex;
+    }).then(async (ok) => {
+      if (!ok) return;
+      if (messageIdsToDelete.length > 0) {
+        try {
+          await deleteTelegramFileMessages(messageIdsToDelete);
+        } catch {
+          showToast(
+            'Lixeira esvaziada no índice, mas algumas mensagens no Telegram não puderam ser apagadas.'
+          );
+          return;
+        }
+      }
+      showToast('Lixeira esvaziada permanentemente.');
+    });
   };
 
   const handleUploadFiles = async (fileList: FileList | File[]) => {
-    if (!session || !driveIndex) return;
+    const activeSession = sessionRef.current;
+    const startIndex = driveIndexRef.current;
+    if (!activeSession || !startIndex) return;
     const filesArray = Array.from(fileList);
     if (filesArray.length === 0) return;
 
-    const targetFolderId = currentFolderId;
-    const folderPath = getFolderPath(targetFolderId, driveIndex.folders);
+    const targetFolderId = quickFilter === 'all' ? currentFolderId : null;
+    const folderPath = getFolderPath(targetFolderId, startIndex.folders);
     const uploadedEntries: DriveFile[] = [];
 
     const queuedItems = filesArray.map((file, idx) => ({
@@ -382,6 +733,7 @@ export default function App() {
           folderPath,
           taskId,
           uploadChunkToTelegram: uploadChunkBlobToTelegram,
+          deleteUploadedChunks: deleteTelegramFileMessages,
           onTaskUpdate: upsertTransfer,
         });
         uploadedEntries.push(uploaded);
@@ -395,20 +747,42 @@ export default function App() {
     }
 
     if (uploadedEntries.length > 0) {
-      await commitIndexChange((prev) => ({
-        ...prev,
-        files: [...prev.files, ...uploadedEntries],
-      }));
-      showToast(
-        uploadedEntries.length === 1
-          ? `"${uploadedEntries[0].name}" enviado sem compressão.`
-          : `${uploadedEntries.length} arquivos enviados sem compressão.`
+      // Runs inside serialized queue & reads latest driveIndexRef.current so edits made during
+      // long uploads are NEVER overwritten. Also preserves uploaded files in state if save fails.
+      const saved = await commitIndexChange(
+        (prev) => {
+          const existingIds = new Set(prev.files.map((f) => f.id));
+          const uniqueNew = uploadedEntries.filter((f) => !existingIds.has(f.id));
+          const folderStillActive =
+            targetFolderId !== null &&
+            prev.folders.some(
+              (folder) => folder.id === targetFolderId && !isTrashedItem(folder)
+            );
+          const resolvedEntries = uniqueNew.map((entry) => ({
+            ...entry,
+            folderId: folderStillActive ? targetFolderId : null,
+          }));
+          return {
+            ...prev,
+            lastActivityAt: new Date().toISOString(),
+            files: [...prev.files, ...resolvedEntries],
+          };
+        },
+        {revertOnFailure: false}
       );
+
+      if (saved) {
+        showToast(
+          uploadedEntries.length === 1
+            ? `"${uploadedEntries[0].name}" enviado sem compressão.`
+            : `${uploadedEntries.length} arquivos enviados sem compressão.`
+        );
+      }
     }
   };
 
   const handleDownloadFile = async (file: DriveFile) => {
-    if (!session) return;
+    if (!sessionRef.current) return;
     try {
       await downloadFileFromDrive({
         file,
@@ -425,15 +799,27 @@ export default function App() {
   };
 
   const handleRebuildIndex = async () => {
-    if (!session || !driveIndex) return;
-    const rebuilt = await rebuildIndexFromTelegramHistory();
-    setDriveIndex(rebuilt);
+    await saveQueueRef.current.enqueue(async () => {
+      const current = driveIndexRef.current;
+      if (!sessionRef.current || !current) return;
+      const guard = resolveGuardConfig(current, loadLocalGuardConfig());
+      const rebuilt = await rebuildIndexFromTelegramHistory({
+        lastConfirmedAt: guard.lastConfirmedAt,
+        checkInIntervalDays: guard.checkInIntervalDays,
+        scheduledReminderMsgId: guard.scheduledReminderMsgId,
+      });
+      setDriveIndexSynced(rebuilt);
+      setSaveError(null);
+      setCurrentFolderId(null);
+      setQuickFilter('all');
+    });
   };
 
   const handleSelectCheckInInterval = useCallback(
     (intervalDays: CheckInIntervalDays) => {
-      if (!driveIndex) return;
-      const resolved = resolveGuardConfig(driveIndex, loadLocalGuardConfig());
+      const current = driveIndexRef.current;
+      if (!current) return;
+      const resolved = resolveGuardConfig(current, loadLocalGuardConfig());
       const nextConfig = {
         ...resolved,
         checkInIntervalDays: intervalDays,
@@ -444,26 +830,36 @@ export default function App() {
         checkInIntervalDays: intervalDays,
       }));
     },
-    [driveIndex, commitIndexChange]
+    [commitIndexChange]
   );
 
   const handleConfirmActivity = async (intervalDays: CheckInIntervalDays) => {
-    if (!session || !driveIndex) return;
+    const current = driveIndexRef.current;
+    if (!sessionRef.current || !current) return;
     const nowIso = new Date().toISOString();
     const nextCheckInDate = computeNextCheckInDate(nowIso, intervalDays);
 
-    const scheduledMsgId = await rescheduleTelegramInactivityReminder(
-      nextCheckInDate,
-      driveIndex.scheduledReminderMsgId
-    );
+    let scheduledMsgId: number | null = null;
+    let scheduleFailureDetail: string | null = null;
 
+    try {
+      scheduledMsgId = await rescheduleTelegramInactivityReminder(
+        nextCheckInDate,
+        current.scheduledReminderMsgId
+      );
+    } catch (err) {
+      scheduleFailureDetail =
+        err instanceof Error ? err.message : 'erro inesperado no Telegram';
+    }
+
+    // Always persist lastConfirmedAt & interval even if Telegram scheduling failed
     saveLocalGuardConfig({
       lastConfirmedAt: nowIso,
       checkInIntervalDays: intervalDays,
       scheduledReminderMsgId: scheduledMsgId,
     });
 
-    await commitIndexChange((prev) => ({
+    const saved = await commitIndexChange((prev) => ({
       ...prev,
       lastActivityAt: nowIso,
       lastConfirmedAt: nowIso,
@@ -472,14 +868,66 @@ export default function App() {
     }));
 
     await scheduleCapacitorInactivityNotification(nextCheckInDate, intervalDays);
-    setInactivityModalOpen(false);
-    showToast('Atividade confirmada! Próxima cobrança agendada no Telegram.');
+
+    if (scheduleFailureDetail) {
+      setInactivityReminderWarning(
+        `Check-in salvo no NinjaDrive (${
+          saved ? 'índice e dispositivo' : 'dispositivo local'
+        }), mas o lembrete agendado nas Mensagens Salvas do Telegram falhou (${scheduleFailureDetail}).`
+      );
+      showToast(
+        'Check-in salvo, mas houve falha ao agendar o lembrete no Telegram.'
+      );
+      return;
+    }
+
+    setInactivityReminderWarning(null);
+    if (saved) {
+      setInactivityModalOpen(false);
+      showToast('Atividade confirmada! Próxima cobrança agendada no Telegram.');
+    }
+  };
+
+  const handleRetryScheduleReminder = async (
+    intervalDays: CheckInIntervalDays
+  ) => {
+    const current = driveIndexRef.current;
+    if (!sessionRef.current || !current) return;
+
+    const resolved = resolveGuardConfig(current, loadLocalGuardConfig());
+    const nextCheckInDate = computeNextCheckInDate(
+      resolved.lastConfirmedAt,
+      intervalDays
+    );
+
+    const scheduledMsgId = await rescheduleTelegramInactivityReminder(
+      nextCheckInDate,
+      resolved.scheduledReminderMsgId
+    );
+
+    saveLocalGuardConfig({
+      lastConfirmedAt: resolved.lastConfirmedAt,
+      checkInIntervalDays: intervalDays,
+      scheduledReminderMsgId: scheduledMsgId,
+    });
+
+    const saved = await commitIndexChange((prev) => ({
+      ...prev,
+      checkInIntervalDays: intervalDays,
+      scheduledReminderMsgId: scheduledMsgId,
+    }));
+
+    await scheduleCapacitorInactivityNotification(nextCheckInDate, intervalDays);
+    setInactivityReminderWarning(null);
+    if (saved) {
+      showToast('Lembrete agendado no Telegram com sucesso!');
+    }
   };
 
   const handleTestInactivityAlert = async (
     intervalDays: CheckInIntervalDays
   ) => {
-    if (!session || !driveIndex) return;
+    if (!sessionRef.current || !driveIndexRef.current) return;
     await scheduleTelegramTestInactivityAlert(intervalDays);
     await scheduleCapacitorTestNotification(10);
     showToast(
@@ -501,8 +949,9 @@ export default function App() {
 
   const audioQueue = useMemo(() => {
     if (!driveIndex || !currentTrack) return [];
+    const activeFiles = driveIndex.files.filter((f) => !isTrashedItem(f));
     if (playbackQueue && playbackQueue.length > 0) {
-      const byId = new Map(driveIndex.files.map((f) => [f.id, f]));
+      const byId = new Map(activeFiles.map((f) => [f.id, f]));
       const synced = playbackQueue
         .map((item) => byId.get(item.id))
         .filter((f): f is DriveFile => f !== undefined && isAudioFile(f));
@@ -510,7 +959,7 @@ export default function App() {
         return synced;
       }
     }
-    const sameFolder = driveIndex.files
+    const sameFolder = activeFiles
       .filter(
         (f) =>
           (f.folderId ?? null) === (currentTrack.folderId ?? null) &&
@@ -549,6 +998,165 @@ export default function App() {
     );
   }
 
+  // Blocking Safe-Boot Screen: Missing Storage Channel (never auto-creates)
+  if (session && bootIssue?.type === 'channel-missing') {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-[#0B0F17] px-4 py-6 text-slate-100">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="channel-missing-title"
+          className="w-full max-w-md rounded-2xl border border-[#1F2A3D] bg-[#111827] p-6 shadow-2xl"
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-500/35 bg-amber-500/15 text-amber-400">
+              <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h1
+                id="channel-missing-title"
+                className="font-display text-base font-semibold text-slate-100"
+              >
+                Canal de armazenamento não encontrado
+              </h1>
+              <p className="text-xs text-slate-400">{session.userLabel}</p>
+            </div>
+          </div>
+
+          <p className="mt-4 text-xs leading-relaxed text-slate-300">
+            Nenhum canal{' '}
+            <span className="font-mono text-slate-100">
+              {STORAGE_CHANNEL_TITLE}
+            </span>{' '}
+            encontrado. Deseja criar um novo agora?
+          </p>
+          <p className="mt-2 text-xs leading-relaxed text-slate-400">
+            Se você já usa o NinjaDrive nesta conta, tente buscar novamente nos
+            seus chats ativos e arquivados antes de criar um novo canal, para
+            evitar duplicidade.
+          </p>
+
+          <div className="mt-6 flex flex-col gap-2.5">
+            <button
+              type="button"
+              disabled={bootActionBusy}
+              onClick={() => void handleRetryChannelSearch()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 transition-colors"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${bootActionBusy ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>Tentar buscar novamente</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bootActionBusy}
+              onClick={() => void handleConfirmCreateChannel()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[#1F2A3D] bg-[#161F30] px-4 py-2.5 text-xs font-medium text-slate-100 hover:bg-slate-800 disabled:opacity-50 transition-colors"
+            >
+              <FolderPlus className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              <span>Criar novo canal</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bootActionBusy}
+              onClick={() => void handleLogout()}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/10 transition-colors"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Sair da conta</span>
+            </button>
+          </div>
+        </div>
+
+        {toastMessage && (
+          <div
+            role="status"
+            className="fixed left-1/2 top-4 z-50 w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 rounded-lg border border-sky-500/35 bg-[#161F30] px-4 py-2.5 text-center text-xs font-medium text-slate-100 shadow-xl"
+          >
+            {toastMessage}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // Blocking Fail-Safe Screen: Pinned index.json exists but failed download/parse (never falls back to empty)
+  if (session && bootIssue?.type === 'index-read-failed') {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-[#0B0F17] px-4 py-6 text-slate-100">
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="index-read-failed-title"
+          className="w-full max-w-md rounded-2xl border border-rose-500/35 bg-[#111827] p-6 shadow-2xl"
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-rose-500/35 bg-rose-500/15 text-rose-400">
+              <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h1
+                id="index-read-failed-title"
+                className="font-display text-base font-semibold text-rose-200"
+              >
+                Falha ao ler o índice no Telegram — nenhum dado foi alterado
+              </h1>
+              <p className="text-xs text-slate-400">{session.userLabel}</p>
+            </div>
+          </div>
+
+          <p className="mt-4 rounded-lg border border-[#1F2A3D] bg-[#0B0F17] px-3.5 py-2.5 text-xs leading-relaxed text-slate-300">
+            {bootIssue.message}
+          </p>
+          <p className="mt-2.5 text-xs leading-relaxed text-slate-400">
+            Para proteger seus arquivos, o NinjaDrive não criou um índice vazio
+            nem sobrescreveu o{' '}
+            <span className="font-mono text-slate-300">index.json</span> fixado.
+            Verifique sua conexão e tente novamente.
+          </p>
+
+          <div className="mt-6 flex flex-col gap-2.5">
+            <button
+              type="button"
+              disabled={bootActionBusy}
+              onClick={() => void handleRetryReadIndex()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 transition-colors"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${bootActionBusy ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>Tentar novamente</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={bootActionBusy}
+              onClick={() => void handleLogout()}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/10 transition-colors"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Sair da conta</span>
+            </button>
+          </div>
+        </div>
+
+        {toastMessage && (
+          <div
+            role="status"
+            className="fixed left-1/2 top-4 z-50 w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 rounded-lg border border-sky-500/35 bg-[#161F30] px-4 py-2.5 text-center text-xs font-medium text-slate-100 shadow-xl"
+          >
+            {toastMessage}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   if (!session || !driveIndex) {
     return (
       <>
@@ -570,6 +1178,13 @@ export default function App() {
     guardConfig.lastConfirmedAt,
     guardConfig.checkInIntervalDays
   );
+
+  const activeFolderCount = driveIndex.folders.filter(
+    (f) => !isTrashedItem(f)
+  ).length;
+  const activeFileCount = driveIndex.files.filter(
+    (f) => !isTrashedItem(f)
+  ).length;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#0B0F17] text-slate-100">
@@ -623,7 +1238,10 @@ export default function App() {
 
               {syncing && (
                 <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-sky-400 whitespace-nowrap shrink-0">
-                  <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  <RefreshCw
+                    className="h-3 w-3 animate-spin"
+                    aria-hidden="true"
+                  />
                   <span>Sincronizando...</span>
                 </span>
               )}
@@ -647,6 +1265,34 @@ export default function App() {
             </div>
           </header>
 
+          {/* Persistent Index Save Error Banner (never auto-dismisses) */}
+          {saveError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-500/40 bg-rose-500/15 px-4 py-2.5 sm:px-6 text-xs text-rose-100"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle
+                  className="h-4 w-4 shrink-0 text-rose-400"
+                  aria-hidden="true"
+                />
+                <span className="leading-snug">{saveError.message}</span>
+              </div>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={saveError.retry}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Tentar salvar índice novamente</span>
+              </button>
+            </div>
+          )}
+
           {/* File Explorer Viewport */}
           <FileExplorer
             folders={driveIndex.folders}
@@ -659,13 +1305,18 @@ export default function App() {
             onCreateFolder={handleCreateFolder}
             onRenameFolder={handleRenameFolder}
             onMoveFolder={handleMoveFolder}
-            onDeleteFolder={handleDeleteFolder}
+            onDeleteFolder={handleSoftDeleteFolder}
+            onRestoreFolder={handleRestoreFolder}
+            onPermanentDeleteFolder={handlePermanentDeleteFolder}
             onUploadFiles={(list) => void handleUploadFiles(list)}
             onPlayAudio={handlePlayAudio}
             onDownloadFile={(file) => void handleDownloadFile(file)}
             onRenameFile={handleRenameFile}
             onMoveFile={handleMoveFile}
-            onDeleteFile={handleDeleteFile}
+            onDeleteFile={handleSoftDeleteFile}
+            onRestoreFile={handleRestoreFile}
+            onPermanentDeleteFile={handlePermanentDeleteFile}
+            onEmptyTrash={handleEmptyTrash}
             onSendFolderToTelegram={(folder) => {
               const collected = collectFolderMessageIds(
                 folder.id,
@@ -724,9 +1375,11 @@ export default function App() {
         isOpen={inactivityModalOpen}
         status={inactivityStatus}
         scheduledReminderMsgId={guardConfig.scheduledReminderMsgId}
+        reminderWarning={inactivityReminderWarning}
         onClose={() => setInactivityModalOpen(false)}
         onSelectInterval={handleSelectCheckInInterval}
         onConfirmActivity={handleConfirmActivity}
+        onRetryScheduleReminder={handleRetryScheduleReminder}
         onTestAlert={handleTestInactivityAlert}
       />
 
@@ -734,8 +1387,8 @@ export default function App() {
       <SettingsModal
         isOpen={settingsOpen}
         session={session}
-        folderCount={driveIndex.folders.length}
-        fileCount={driveIndex.files.length}
+        folderCount={activeFolderCount}
+        fileCount={activeFileCount}
         onClose={() => setSettingsOpen(false)}
         onRebuildIndex={handleRebuildIndex}
         onLogout={() => void handleLogout()}

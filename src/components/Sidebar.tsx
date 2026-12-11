@@ -13,11 +13,12 @@ import {
   Music,
   PanelLeftClose,
   Settings,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {DriveFile, DriveFolder, QuickFilter} from '../types/drive';
 import {formatBytes} from '../services/chunkTransfer';
-import {matchesQuickFilter} from '../services/driveIndex';
+import {isTrashedItem, matchesQuickFilter} from '../services/driveIndex';
 import {PWAInstallButton} from './PWAInstallButton';
 
 interface SidebarProps {
@@ -53,9 +54,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
 
+  const activeFolders = useMemo(
+    () => folders.filter((f) => !isTrashedItem(f)),
+    [folders]
+  );
+
+  const activeFiles = useMemo(
+    () => files.filter((f) => !isTrashedItem(f)),
+    [files]
+  );
+
+  const trashCount = useMemo(() => {
+    const trashedFolderIds = new Set(
+      folders.filter((f) => isTrashedItem(f)).map((f) => f.id)
+    );
+    const topTrashedFolders = folders.filter(
+      (f) =>
+        isTrashedItem(f) &&
+        !(f.parentId && trashedFolderIds.has(f.parentId))
+    ).length;
+    const standaloneTrashedFiles = files.filter(
+      (f) =>
+        isTrashedItem(f) &&
+        !(f.folderId && trashedFolderIds.has(f.folderId))
+    ).length;
+    return topTrashedFolders + standaloneTrashedFiles;
+  }, [folders, files]);
+
   const childrenByParent = useMemo(() => {
     const map = new Map<string | null, DriveFolder[]>();
-    for (const folder of folders) {
+    for (const folder of activeFolders) {
       const key = folder.parentId ?? null;
       const list = map.get(key) || [];
       list.push(folder);
@@ -65,21 +93,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
       list.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
     }
     return map;
-  }, [folders]);
+  }, [activeFolders]);
 
   const filterCounts = useMemo(
     () => ({
-      all: files.length,
-      audio: files.filter((f) => matchesQuickFilter(f, 'audio')).length,
-      photos: files.filter((f) => matchesQuickFilter(f, 'photos')).length,
-      documents: files.filter((f) => matchesQuickFilter(f, 'documents')).length,
+      all: activeFiles.length,
+      audio: activeFiles.filter((f) => matchesQuickFilter(f, 'audio')).length,
+      photos: activeFiles.filter((f) => matchesQuickFilter(f, 'photos')).length,
+      documents: activeFiles.filter((f) => matchesQuickFilter(f, 'documents'))
+        .length,
+      trash: trashCount,
     }),
-    [files]
+    [activeFiles, trashCount]
   );
 
   const totalIndexedBytes = useMemo(
-    () => files.reduce((acc, f) => acc + f.size, 0),
-    [files]
+    () => activeFiles.reduce((acc, f) => acc + f.size, 0),
+    [activeFiles]
   );
 
   const toggleExpand = (folderId: string) => {
@@ -185,6 +215,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: FileText,
       count: filterCounts.documents,
     },
+    {
+      id: 'trash',
+      label: 'Lixeira',
+      icon: Trash2,
+      count: filterCounts.trash,
+    },
   ];
 
   const sidebarContent = (
@@ -241,21 +277,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   type="button"
                   onClick={() => {
                     onSelectFilter(item.id);
-                    if (item.id === 'all') {
+                    if (item.id === 'all' || item.id === 'trash') {
                       onSelectFolder(null);
                     }
                     onCloseMobile();
                   }}
                   className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                     isSelected
-                      ? 'bg-sky-500/15 text-sky-300'
+                      ? item.id === 'trash'
+                        ? 'bg-rose-500/15 text-rose-300'
+                        : 'bg-sky-500/15 text-sky-300'
                       : 'text-slate-300 hover:bg-[#161F30] hover:text-slate-100'
                   }`}
                 >
                   <span className="flex items-center gap-2.5 truncate">
                     <Icon
                       className={`h-4 w-4 shrink-0 ${
-                        isSelected ? 'text-sky-400' : 'text-slate-400'
+                        isSelected
+                          ? item.id === 'trash'
+                            ? 'text-rose-400'
+                            : 'text-sky-400'
+                          : 'text-slate-400'
                       }`}
                     />
                     <span className="truncate">{item.label}</span>
@@ -286,7 +328,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           </div>
           <div className="mt-2">
-            {folders.length === 0 ? (
+            {activeFolders.length === 0 ? (
               <p className="px-2.5 py-2 text-xs text-slate-500">
                 Nenhuma pasta criada ainda.
               </p>
@@ -305,7 +347,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span>Ilimitado via Telegram</span>
           </div>
           <p className="font-mono text-[11px] tabular-nums text-slate-400">
-            {files.length} {files.length === 1 ? 'arquivo' : 'arquivos'} ·{' '}
+            {activeFiles.length} {activeFiles.length === 1 ? 'arquivo' : 'arquivos'} ·{' '}
             {formatBytes(totalIndexedBytes)}
           </p>
           <p className="truncate text-[11px] text-slate-500">{userLabel}</p>
