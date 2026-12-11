@@ -7,6 +7,8 @@ test('createSerializedTaskQueue runs concurrent mutations strictly sequentially 
   const events: string[] = [];
   let state = 0;
 
+  assert.equal(queue.getPendingCount(), 0);
+
   const p1 = queue.enqueue(async () => {
     events.push('start-1');
     const snap = state;
@@ -30,9 +32,11 @@ test('createSerializedTaskQueue runs concurrent mutations strictly sequentially 
     return state;
   });
 
+  assert.equal(queue.getPendingCount(), 3);
   assert.equal(await p1, 1);
   await assert.rejects(p2, /transient/);
   assert.equal(await p3, 11);
+  assert.equal(queue.getPendingCount(), 0);
   assert.deepEqual(events, ['start-1', 'end-1', 'start-2-fail', 'start-3', 'end-3']);
 });
 

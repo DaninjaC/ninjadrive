@@ -5,13 +5,14 @@ import type {EntityLike} from 'telegram/define';
 
 /**
  * GramJS's `client.sendFile` calls `uploadFile` without forwarding `maxBufferSize`,
- * which defaults to `20 * 1024 * 1024 - 1`. For any `CustomFile` larger than that,
+ * which defaults to `20 * 1024 * 1024 - 1`. For any payload larger than that,
  * GramJS ignores `customFile.buffer` and reads `customFile.path`, throwing:
  * "Either one of `buffer` or `filePath` should be specified" when `path === ''`.
  */
 export const GRAMJS_DIRECT_CUSTOM_FILE_LIMIT = 20 * 1024 * 1024 - 1;
 
 export type UploadableBinary = Blob | ArrayBuffer | Uint8Array;
+export type NamedBuffer = Buffer & {name?: string};
 
 export interface GramJsUploadClient<TPeer = EntityLike> {
   uploadFile: (params: {
@@ -23,7 +24,7 @@ export interface GramJsUploadClient<TPeer = EntityLike> {
   sendFile: (
     entity: TPeer,
     params: {
-      file: CustomFile | Api.InputFile | Api.InputFileBig;
+      file: NamedBuffer | CustomFile | Api.InputFile | Api.InputFileBig;
       caption?: string;
       forceDocument?: boolean;
       silent?: boolean;
@@ -51,6 +52,19 @@ export async function toNodeBuffer(data: UploadableBinary): Promise<Buffer> {
 }
 
 /**
+ * Creates a named Node `Buffer` (`buf.name = fileName`) accepted natively by GramJS
+ * `client.sendFile` without relying on cross-bundle `instanceof CustomFile` checks.
+ */
+export async function createNamedBuffer(
+  fileName: string,
+  data: UploadableBinary
+): Promise<NamedBuffer> {
+  const buf = (await toNodeBuffer(data)) as NamedBuffer;
+  buf.name = fileName;
+  return buf;
+}
+
+/**
  * Instantiates a GramJS `CustomFile` backed by a real Node `Buffer` instance.
  */
 export async function createGramJsCustomFile(
@@ -62,13 +76,14 @@ export async function createGramJsCustomFile(
 }
 
 /**
- * Uploads and sends a binary payload to a Telegram peer via GramJS `CustomFile` with
- * `forceDocument: true` (zero compression).
+ * Uploads and sends a binary payload to a Telegram peer with `forceDocument: true`
+ * (zero compression).
  *
- * - Files <= 20 MB - 1 byte: passed directly as `CustomFile` to `client.sendFile`.
- * - Files > 20 MB - 1 byte: uploaded first via `client.uploadFile` with explicit
- *   `maxBufferSize: customFile.size` so GramJS uses `customFile.buffer` instead of
- *   requiring a filesystem `filePath`, then sent via `client.sendFile` as a document.
+ * - Payloads <= 20 MB - 1 byte: passed directly as a named `Buffer` (`buf.name = fileName`)
+ *   to `client.sendFile` (GramJS converts it internally via `Buffer.isBuffer`).
+ * - Payloads > 20 MB - 1 byte: uploaded first via `client.uploadFile` using a `CustomFile`
+ *   with explicit `maxBufferSize: customFile.size` so GramJS uses `customFile.buffer`
+ *   instead of requiring a filesystem `filePath`, then sent via `client.sendFile`.
  */
 export async function sendCustomFileToPeer<TPeer = EntityLike>(
   client: GramJsUploadClient<TPeer>,
@@ -81,9 +96,15 @@ export async function sendCustomFileToPeer<TPeer = EntityLike>(
     onProgress?: (ratio: number) => void;
   }
 ): Promise<{id: number}> {
-  const customFile = await createGramJsCustomFile(opts.fileName, opts.data);
+  const fileBuffer = await toNodeBuffer(opts.data);
 
-  if (customFile.size > GRAMJS_DIRECT_CUSTOM_FILE_LIMIT) {
+  if (fileBuffer.byteLength > GRAMJS_DIRECT_CUSTOM_FILE_LIMIT) {
+    const customFile = new CustomFile(
+      opts.fileName,
+      fileBuffer.byteLength,
+      '',
+      fileBuffer
+    );
     const uploadedHandle = await client.uploadFile({
       file: customFile,
       workers: 1,
@@ -102,8 +123,11 @@ export async function sendCustomFileToPeer<TPeer = EntityLike>(
     });
   }
 
+  const namedBuf = fileBuffer as NamedBuffer;
+  namedBuf.name = opts.fileName;
+
   return client.sendFile(peer, {
-    file: customFile,
+    file: namedBuf,
     caption: opts.caption,
     forceDocument: true,
     silent: opts.silent ?? true,

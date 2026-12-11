@@ -196,7 +196,10 @@ export async function uploadFileToDrive(params: {
       fileName: file.name,
       direction: 'upload',
       totalBytes: Math.max(1, file.size),
-      transferredBytes: Math.min(file.size, transferredBytes),
+      transferredBytes:
+        status === 'completed'
+          ? Math.max(1, file.size)
+          : Math.min(file.size, transferredBytes),
       speedBps: status === 'completed' ? 0 : transferredBytes / elapsedSec,
       status,
       chunkIndex,

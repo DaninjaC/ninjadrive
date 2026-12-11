@@ -156,6 +156,31 @@ export default function App() {
     }
   }, [driveIndex, session]);
 
+  const hasActiveTransfers = useMemo(
+    () => transfers.some((t) => t.status === 'active' || t.status === 'queued'),
+    [transfers]
+  );
+
+  // Prevent accidental F5 reload or tab close while uploads, downloads, or index.json saves are in flight
+  useEffect(() => {
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      const hasPendingSave =
+        syncing ||
+        pendingSyncCountRef.current > 0 ||
+        saveQueueRef.current.getPendingCount() > 0;
+
+      if (hasActiveTransfers || hasPendingSave) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [hasActiveTransfers, syncing]);
+
   const hydrateIndexWithGuard = useCallback((loaded: DriveIndex): DriveIndex => {
     const resolved = resolveGuardConfig(loaded, loadLocalGuardConfig());
     saveLocalGuardConfig(resolved);
@@ -703,7 +728,6 @@ export default function App() {
 
     const targetFolderId = quickFilter === 'all' ? currentFolderId : null;
     const folderPath = getFolderPath(targetFolderId, startIndex.folders);
-    const uploadedEntries: DriveFile[] = [];
 
     const queuedItems = filesArray.map((file, idx) => ({
       file,
@@ -725,9 +749,13 @@ export default function App() {
     }));
     setTransfers((prev) => [...queuedTasks, ...prev]);
 
+    let committedCount = 0;
+    let lastCommittedName = '';
+
     for (const {file, taskId} of queuedItems) {
+      let uploaded: DriveFile;
       try {
-        const uploaded = await uploadFileToDrive({
+        uploaded = await uploadFileToDrive({
           file,
           folderId: targetFolderId,
           folderPath,
@@ -736,48 +764,65 @@ export default function App() {
           deleteUploadedChunks: deleteTelegramFileMessages,
           onTaskUpdate: upsertTransfer,
         });
-        uploadedEntries.push(uploaded);
       } catch (err) {
         showToast(
           err instanceof Error
             ? `Erro no envio de ${file.name}: ${err.message}`
             : `Falha ao enviar ${file.name}.`
         );
+        continue;
       }
-    }
 
-    if (uploadedEntries.length > 0) {
-      // Runs inside serialized queue & reads latest driveIndexRef.current so edits made during
-      // long uploads are NEVER overwritten. Also preserves uploaded files in state if save fails.
+      // Immediately mark this transfer completed so the active counter ("em andamento") decrements right away
+      setTransfers((prev) =>
+        prev.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                status: 'completed',
+                transferredBytes: Math.max(1, t.totalBytes),
+                speedBps: 0,
+              }
+            : t
+        )
+      );
+
+      // Commit THIS individual file to driveIndex & index.json immediately (never wait for full batch)
       const saved = await commitIndexChange(
         (prev) => {
-          const existingIds = new Set(prev.files.map((f) => f.id));
-          const uniqueNew = uploadedEntries.filter((f) => !existingIds.has(f.id));
+          if (prev.files.some((f) => f.id === uploaded.id)) {
+            return prev;
+          }
           const folderStillActive =
             targetFolderId !== null &&
             prev.folders.some(
               (folder) => folder.id === targetFolderId && !isTrashedItem(folder)
             );
-          const resolvedEntries = uniqueNew.map((entry) => ({
-            ...entry,
+          const resolvedEntry: DriveFile = {
+            ...uploaded,
             folderId: folderStillActive ? targetFolderId : null,
-          }));
+          };
           return {
             ...prev,
             lastActivityAt: new Date().toISOString(),
-            files: [...prev.files, ...resolvedEntries],
+            files: [...prev.files, resolvedEntry],
           };
         },
         {revertOnFailure: false}
       );
 
       if (saved) {
-        showToast(
-          uploadedEntries.length === 1
-            ? `"${uploadedEntries[0].name}" enviado sem compressão.`
-            : `${uploadedEntries.length} arquivos enviados sem compressão.`
-        );
+        committedCount += 1;
+        lastCommittedName = uploaded.name;
       }
+    }
+
+    if (committedCount > 0) {
+      showToast(
+        committedCount === 1
+          ? `"${lastCommittedName}" enviado sem compressão.`
+          : `${committedCount} arquivos enviados sem compressão.`
+      );
     }
   };
 

@@ -510,16 +510,24 @@ export async function saveDriveIndexToTelegram(
           finalIndex = mergeDriveIndices(finalIndex, remoteSnapshot.index, now);
         }
 
-        const jsonBytes = new TextEncoder().encode(
-          JSON.stringify(finalIndex, null, 2)
-        );
+        const buf = Buffer.from(
+          JSON.stringify(finalIndex, null, 2),
+          'utf-8'
+        ) as Buffer & {name?: string};
+        buf.name = INDEX_FILE_NAME;
 
-        const sentMsg = await sendCustomFileToPeer(runtime.client, channel, {
-          fileName: INDEX_FILE_NAME,
-          data: jsonBytes,
+        const sentMsg = await runtime.client.sendFile(channel, {
+          file: buf,
           caption: `NinjaDrive Index v${finalIndex.version} • ${nowIso}`,
+          forceDocument: true,
           silent: true,
         });
+
+        if (!sentMsg || typeof sentMsg.id !== 'number') {
+          throw new Error(
+            'O Telegram não retornou o identificador da mensagem de index.json.'
+          );
+        }
 
         await runtime.client.pinMessage(channel, sentMsg.id, {notify: false});
         runtime.lastPinnedMessageId = sentMsg.id;

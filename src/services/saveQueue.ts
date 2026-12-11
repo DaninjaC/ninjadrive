@@ -4,9 +4,26 @@
  */
 export function createSerializedTaskQueue() {
   let tail: Promise<void> = Promise.resolve();
+  let pending = 0;
 
   const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
-    const run = tail.then(task, task);
+    pending += 1;
+    const run = tail.then(
+      async () => {
+        try {
+          return await task();
+        } finally {
+          pending = Math.max(0, pending - 1);
+        }
+      },
+      async () => {
+        try {
+          return await task();
+        } finally {
+          pending = Math.max(0, pending - 1);
+        }
+      }
+    );
     // Keep the queue alive even if one task rejects
     tail = run.then(
       () => undefined,
@@ -15,7 +32,9 @@ export function createSerializedTaskQueue() {
     return run;
   };
 
-  return {enqueue};
+  const getPendingCount = () => pending;
+
+  return {enqueue, getPendingCount};
 }
 
 /**

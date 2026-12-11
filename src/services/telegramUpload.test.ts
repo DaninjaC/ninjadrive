@@ -35,7 +35,7 @@ test('createGramJsCustomFile converts Blob, ArrayBuffer, and Uint8Array into a C
   assert.deepEqual(Array.from(fromArrayBuffer.buffer!), [9, 8]);
 });
 
-test('sendCustomFileToPeer sends files <= 20 MB directly via sendFile with forceDocument: true and real Buffer CustomFile', async () => {
+test('sendCustomFileToPeer sends files <= 20 MB directly via sendFile with forceDocument: true and named Buffer', async () => {
   let uploadFileCalled = false;
   const sendCalls: Array<Parameters<GramJsUploadClient<string>['sendFile']>[1]> =
     [];
@@ -63,9 +63,10 @@ test('sendCustomFileToPeer sends files <= 20 MB directly via sendFile with force
   assert.equal(sendCalls.length, 1);
   const sendParams = sendCalls[0];
   assert.equal(sendParams.forceDocument, true);
-  assert.ok(sendParams.file instanceof CustomFile);
-  assert.equal(Buffer.isBuffer(sendParams.file.buffer), true);
-  assert.equal(sendParams.file.size, 13);
+  assert.equal(Buffer.isBuffer(sendParams.file), true);
+  const sentBuf = sendParams.file as Buffer & {name?: string};
+  assert.equal(sentBuf.name, 'index.json');
+  assert.equal(sentBuf.byteLength, 13);
 });
 
 test('sendCustomFileToPeer uploads files > 20 MB via uploadFile with explicit maxBufferSize before sendFile', async () => {
